@@ -20,6 +20,7 @@ import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
 from . import COMPONENT_ABS_DIR, Helper
 from .controller import get_controller
+from homeassistant.components.mqtt import async_subscribe
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,9 +37,18 @@ CONF_HUMIDITY_SENSOR = 'humidity_sensor'
 CONF_POWER_SENSOR = 'power_sensor'
 CONF_POWER_SENSOR_RESTORE_STATE = 'power_sensor_restore_state'
 
+#them
+switch = ["on", "off"]
+mode = ["auto", "cool", "dry", "fan_only", "heat"]
+temperature = [str(temp) for temp in range(16, 32)]  # Generating temperature values from 16 to 31
+speed = ["auto", "low", "mid", "high"]
+
+# them
+EASYIOT_CONTROLLER = "Easyiot"
+
 SUPPORT_FLAGS = (
-    SUPPORT_TARGET_TEMPERATURE | 
-    SUPPORT_FAN_MODE
+        SUPPORT_TARGET_TEMPERATURE |
+        SUPPORT_FAN_MODE
 )
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
@@ -54,8 +64,49 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
     vol.Optional(CONF_POWER_SENSOR_RESTORE_STATE, default=False): cv.boolean
 })
 
+
+async def set_controller(hass, controller_data, unique_id):
+    """Set controller with given device code."""
+
+    def transform_input(input_string):
+        output = []
+        for i in range(0, len(input_string), 2):
+            output.append(int(input_string[i:i + 2], 16))  # Convert hexadecimal string to integer
+        return output
+
+    def zigbeeUartFrameCalcXOR(msg):
+        xor_result = 0
+        for byte in msg:
+            xor_result ^= byte
+        return xor_result
+
+    try:
+        command_list = []
+        input_string = "8001" + unique_id + "00"
+        output_format = transform_input(input_string)
+        checksum = zigbeeUartFrameCalcXOR(output_format)
+        input_string += hex(checksum)[2:] #set a new AC
+        input_string1 = "820100000083" #enable a feedback function
+        command = "{\"send_command\": \"" + input_string + "\"}"
+        command1 = "{\"send_command\": \"" + input_string1 + "\"}"
+
+        command_list.append(command)
+        command_list.append(command1)
+
+        for c in command_list:
+            service_data = {
+                'topic': controller_data,
+                'payload': c
+            }
+            await hass.services.async_call(
+                'mqtt', 'publish', service_data)
+    except Exception as e:
+        _LOGGER.error(f"Error setting controller: {e}")
+
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
     """Set up the IR Climate platform."""
+    _LOGGER.debug("Setting up the startir platform")
+
     device_code = config.get(CONF_DEVICE_CODE)
     device_files_subdir = os.path.join('codes', 'climate')
     device_files_absdir = os.path.join(COMPONENT_ABS_DIR, device_files_subdir)
@@ -85,7 +136,9 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
 
     with open(device_json_path) as j:
         try:
+            _LOGGER.debug(f"loading json file {device_json_path}")
             device_data = json.load(j)
+            _LOGGER.debug(f"{device_json_path} file loaded")
         except Exception:
             _LOGGER.error("The device Json file is invalid")
             return
@@ -94,20 +147,23 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
         hass, config, device_data
     )])
 
+
 class SmartIRClimate(ClimateEntity, RestoreEntity):
     def __init__(self, hass, config, device_data):
+        _LOGGER.debug(
+            f"SmartIRClimate init started for device {config.get(CONF_NAME)} supported models {device_data['supportedModels']}")
         self.hass = hass
         self._unique_id = config.get(CONF_UNIQUE_ID)
         self._name = config.get(CONF_NAME)
         self._device_code = config.get(CONF_DEVICE_CODE)
         self._controller_data = config.get(CONF_CONTROLLER_DATA)
+        self._topic = '/'.join(self._controller_data.split('/')[:-1])
         self._delay = config.get(CONF_DELAY)
         self._mqtt = config.get(CONF_MQTT)
         self._temperature_sensor = config.get(CONF_TEMPERATURE_SENSOR)
         self._humidity_sensor = config.get(CONF_HUMIDITY_SENSOR)
         self._power_sensor = config.get(CONF_POWER_SENSOR)
         self._power_sensor_restore_state = config.get(CONF_POWER_SENSOR_RESTORE_STATE)
-
         self._manufacturer = device_data['manufacturer']
         self._supported_models = device_data['supportedModels']
         if(self._mqtt == True):
@@ -117,7 +173,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._commands_encoding = device_data['commandsEncoding']
         self._min_temperature = device_data['minTemperature']
         self._max_temperature = device_data['maxTemperature']
-        self._precision = device_data['precision']
+        self._precision = device_data['precision'] 
 
         valid_hvac_modes = [x for x in device_data['operationModes'] if x in HVAC_MODES]
 
@@ -136,8 +192,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._current_humidity = None
 
         self._unit = hass.config.units.temperature_unit
-        
-        #Supported features
+
+        # Supported features
         self._support_flags = SUPPORT_FLAGS
         self._support_swing = False
 
@@ -149,20 +205,74 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._temp_lock = asyncio.Lock()
         self._on_by_remote = False
 
-        #Init the IR/RF controller
+        self.hass.async_create_task(self.async_initialize_controller())
+
+    async def async_initialize_controller(self):
+        # Init the IR/RF controller
         self._controller = get_controller(
             self.hass,
             self._supported_controller,
             self._commands_encoding,
             self._controller_data,
             self._delay)
-            
+        # If controller is EAYIOT, then
+        if self._supported_controller == EASYIOT_CONTROLLER:
+            await set_controller(
+                self.hass, self._controller_data, self._unique_id)
+            await self.async_subscribe_topics()
+
+    async def async_subscribe_topics(self):
+        """Subscribe to MQTT topics."""
+        async def message_handler(msg):
+            await self.async_received_message(msg)
+
+        await async_subscribe(
+            self.hass, self._topic, message_handler
+        )
+
+    async def async_received_message(self, msg):
+        """Handle messages received on zigbee2mqtt/0xf4b3b1fffe45fda8/set topic."""
+        # Check if the message topic matches the expected topic
+        if msg.topic == self._topic:
+            # Check if the payload is not empty
+            if msg.payload:
+                try:
+                    # Parse the JSON payload
+                    payload_dict = json.loads(msg.payload)
+                    # Get the value of the "last_received_command" key
+                    last_received_command = payload_dict.get("last_received_command")
+                    if last_received_command:
+                        # Process the last received command
+                        separated_list = [last_received_command[i:i + 2] for i in range(0, len(last_received_command), 2)]
+                        if len(separated_list) >= 5 and separated_list[0] == "08":
+                            switch_index = int(separated_list[1], 16)
+                            if 0 <= switch_index < len(switch):
+                                if switch[switch_index].lower() == 'off':
+                                    self._hvac_mode = switch[switch_index]
+                                else:
+                                    mode_index = int(separated_list[2], 16)
+                                    if 0 <= mode_index < len(mode):
+                                        self._hvac_mode = mode[mode_index]
+                                        self._last_on_operation = mode[mode_index]
+                                    speed_index = int(separated_list[4], 16)
+                                    if 0 <= speed_index < len(speed):
+                                        self._current_fan_mode = speed[speed_index]
+                                    temperature_index = int(separated_list[3], 16)
+                                    if 0 <= temperature_index < len(temperature):
+                                        self._target_temperature = round(float(temperature[temperature_index]))
+                                await self.async_update_ha_state()
+
+                except json.JSONDecodeError:
+                    # Log the error as a warning or ignore the message
+                    _LOGGER.warning("Invalid JSON payload received: %s", msg.payload)
+
     async def async_added_to_hass(self):
         """Run when entity about to be added."""
         await super().async_added_to_hass()
-    
+        _LOGGER.debug(f"async_added_to_hass {self} {self.name} {self.supported_features}")
+
         last_state = await self.async_get_last_state()
-        
+
         if last_state is not None:
             self._hvac_mode = last_state.state
             self._current_fan_mode = last_state.attributes['fan_mode']
@@ -173,7 +283,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 self._last_on_operation = last_state.attributes['last_on_operation']
 
         if self._temperature_sensor:
-            async_track_state_change(self.hass, self._temperature_sensor, 
+            async_track_state_change(self.hass, self._temperature_sensor,
                                      self._async_temp_sensor_changed)
 
             temp_sensor_state = self.hass.states.get(self._temperature_sensor)
@@ -181,7 +291,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 self._async_update_temp(temp_sensor_state)
 
         if self._humidity_sensor:
-            async_track_state_change(self.hass, self._humidity_sensor, 
+            async_track_state_change(self.hass, self._humidity_sensor,
                                      self._async_humidity_sensor_changed)
 
             humidity_sensor_state = self.hass.states.get(self._humidity_sensor)
@@ -189,7 +299,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 self._async_update_humidity(humidity_sensor_state)
 
         if self._power_sensor:
-            async_track_state_change(self.hass, self._power_sensor, 
+            async_track_state_change(self.hass, self._power_sensor,
                                      self._async_power_sensor_changed)
 
     @property
@@ -218,7 +328,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     def min_temp(self):
         """Return the polling state."""
         return self._min_temperature
-        
+
     @property
     def max_temp(self):
         """Return the polling state."""
@@ -298,14 +408,14 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_temperature(self, **kwargs):
         """Set new target temperatures."""
-        hvac_mode = kwargs.get(ATTR_HVAC_MODE)  
+        hvac_mode = kwargs.get(ATTR_HVAC_MODE)
         temperature = kwargs.get(ATTR_TEMPERATURE)
-          
+
         if temperature is None:
             return
-            
+
         if temperature < self._min_temperature or temperature > self._max_temperature:
-            _LOGGER.warning('The temperature value is out of min/max range') 
+            _LOGGER.warning('The temperature value is out of min/max range')
             return
 
         if self._precision == PRECISION_WHOLE:
@@ -316,28 +426,52 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         if hvac_mode:
             await self.async_set_hvac_mode(hvac_mode)
             return
-        
+
         if not self._hvac_mode.lower() == HVAC_MODE_OFF:
-            await self.send_command()
+            if self._supported_controller == EASYIOT_CONTROLLER:
+                target_temperature = '{0:g}'.format(self._target_temperature)
+                await self._controller.send(self._commands[target_temperature])
+            else:
+                await self.send_command()
 
         await self.async_update_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode):
         """Set operation mode."""
         self._hvac_mode = hvac_mode
-        
+
         if not hvac_mode == HVAC_MODE_OFF:
             self._last_on_operation = hvac_mode
 
-        await self.send_command()
+        if self._supported_controller == EASYIOT_CONTROLLER:
+            if self._hvac_mode.lower() == HVAC_MODE_OFF:
+                await self._controller.send(self._commands['off'])
+                #thay
+                # self.async_write_ha_state()
+                await self.async_update_ha_state()
+                return
+            if self._support_swing == True:
+                await self._controller.send(self._commands[self._hvac_mode.lower()])
+            else:
+                await self._controller.send(self._commands[self._hvac_mode.lower()])
+        else:
+            await self.send_command()
+
         await self.async_update_ha_state()
 
     async def async_set_fan_mode(self, fan_mode):
         """Set fan mode."""
         self._current_fan_mode = fan_mode
-        
+
         if not self._hvac_mode.lower() == HVAC_MODE_OFF:
-            await self.send_command()      
+            if self._supported_controller == EASYIOT_CONTROLLER:
+                if self._current_fan_mode.lower() == 'auto':
+                    await self._controller.send(self._commands['auto1'])
+                else:
+                    await self._controller.send(self._commands[self._current_fan_mode.lower()])
+            else:
+                await self.send_command()
+
         await self.async_update_ha_state()
 
     async def async_set_swing_mode(self, swing_mode):
@@ -345,13 +479,17 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._current_swing_mode = swing_mode
 
         if not self._hvac_mode.lower() == HVAC_MODE_OFF:
-            await self.send_command()
+            if self._supported_controller == EASYIOT_CONTROLLER:
+                await self._controller.send(self._commands[self._current_swing_mode.lower()])
+            else:
+                await self.send_command()
+
         await self.async_update_ha_state()
 
     async def async_turn_off(self):
         """Turn off."""
         await self.async_set_hvac_mode(HVAC_MODE_OFF)
-        
+
     async def async_turn_on(self):
         """Turn on."""
         if self._last_on_operation is not None:
@@ -385,13 +523,14 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
             except Exception as e:
                 _LOGGER.exception(e)
-            
+
     async def _async_temp_sensor_changed(self, entity_id, old_state, new_state):
         """Handle temperature sensor changes."""
         if new_state is None:
             return
 
         self._async_update_temp(new_state)
+
         await self.async_update_ha_state()
 
     async def _async_humidity_sensor_changed(self, entity_id, old_state, new_state):
@@ -400,6 +539,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             return
 
         self._async_update_humidity(new_state)
+
         await self.async_update_ha_state()
 
     async def _async_power_sensor_changed(self, entity_id, old_state, new_state):
@@ -423,6 +563,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             self._on_by_remote = False
             if self._hvac_mode != HVAC_MODE_OFF:
                 self._hvac_mode = HVAC_MODE_OFF
+
             await self.async_update_ha_state()
 
     @callback
