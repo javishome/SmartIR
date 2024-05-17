@@ -40,7 +40,7 @@ CONF_POWER_SENSOR_RESTORE_STATE = 'power_sensor_restore_state'
 #them
 switch = ["on", "off"]
 mode = ["auto", "cool", "dry", "fan_only", "heat"]
-temperature = [str(temp) for temp in range(16, 32)]  # Generating temperature values from 16 to 31
+temperature = [str(temp) for temp in range(16, 31)]  # Generating temperature values from 16 to 31
 speed = ["auto", "low", "mid", "high"]
 
 # them
@@ -71,7 +71,7 @@ async def set_controller(hass, controller_data, unique_id):
     def transform_input(input_string):
         output = []
         for i in range(0, len(input_string), 2):
-            output.append(int(input_string[i:i + 2], 16))  # Convert hexadecimal string to integer
+            output.append(int(input_string[i:i + 2], 16))
         return output
 
     def zigbeeUartFrameCalcXOR(msg):
@@ -102,6 +102,65 @@ async def set_controller(hass, controller_data, unique_id):
                 'mqtt', 'publish', service_data)
     except Exception as e:
         _LOGGER.error(f"Error setting controller: {e}")
+
+async def set_feedback(self, power, mode, temp, fan):
+    def transform_input(input_string):
+        output = []
+        for i in range(0, len(input_string), 2):
+            output.append(int(input_string[i:i + 2], 16))
+        return output
+
+    def zigbeeUartFrameCalcXOR(msg):
+        xor_result = 0
+        for byte in msg:
+            xor_result ^= byte
+        return xor_result
+
+    try:
+        command_list = []
+        if not power is None:
+            input_string4 = "8f0100" + power + "00"
+            output_format4 = transform_input(input_string4)
+            checksum4 = zigbeeUartFrameCalcXOR(output_format4)
+            input_string4 += hex(checksum4)[2:] #power
+            command4 = "{\"send_command\": \"" + input_string4 + "\"}"
+            command_list.append(command4)
+        
+        if not mode is None:
+            input_string = "8f0101" + mode + "00"
+            output_format = transform_input(input_string)
+            checksum = zigbeeUartFrameCalcXOR(output_format)
+            input_string += hex(checksum)[2:] #mode
+            command = "{\"send_command\": \"" + input_string + "\"}"
+            command_list.append(command)
+
+        if not temp is None:
+            input_string1 = "8f0102" + temp + "00"
+            output_format1 = transform_input(input_string1)
+            checksum1 = zigbeeUartFrameCalcXOR(output_format1)
+            input_string1 += hex(checksum1)[2:] #temp
+            command1 = "{\"send_command\": \"" + input_string1 + "\"}"
+            command_list.append(command1)
+
+        if not fan is None:
+            input_string2 = "8f0104" + fan + "00"
+            output_format2 = transform_input(input_string2)
+            checksum2 = zigbeeUartFrameCalcXOR(output_format2)
+            input_string2 += hex(checksum2)[2:] #fan
+            command2 = "{\"send_command\": \"" + input_string2 + "\"}"
+            command_list.append(command2)
+
+        for c in command_list:
+            service_data = {
+                'topic': self._controller_data,
+                'payload': c
+            }
+            await self.hass.services.async_call(
+                'mqtt', 'publish', service_data)
+            await asyncio.sleep(self._delay)
+    except Exception as e:
+        _LOGGER.error(f"Error setting controller: {e}")
+    
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
     """Set up the IR Climate platform."""
@@ -233,38 +292,44 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     async def async_received_message(self, msg):
         """Handle messages received on zigbee2mqtt/0xf4b3b1fffe45fda8/set topic."""
         # Check if the message topic matches the expected topic
-        if msg.topic == self._topic:
-            # Check if the payload is not empty
-            if msg.payload:
-                try:
-                    # Parse the JSON payload
-                    payload_dict = json.loads(msg.payload)
-                    # Get the value of the "last_received_command" key
-                    last_received_command = payload_dict.get("last_received_command")
-                    if last_received_command:
-                        # Process the last received command
-                        separated_list = [last_received_command[i:i + 2] for i in range(0, len(last_received_command), 2)]
-                        if len(separated_list) >= 5 and separated_list[0] == "08":
-                            switch_index = int(separated_list[1], 16)
-                            if 0 <= switch_index < len(switch):
-                                if switch[switch_index].lower() == 'off':
-                                    self._hvac_mode = switch[switch_index]
-                                else:
-                                    mode_index = int(separated_list[2], 16)
-                                    if 0 <= mode_index < len(mode):
-                                        self._hvac_mode = mode[mode_index]
-                                        self._last_on_operation = mode[mode_index]
-                                    speed_index = int(separated_list[4], 16)
-                                    if 0 <= speed_index < len(speed):
-                                        self._current_fan_mode = speed[speed_index]
-                                    temperature_index = int(separated_list[3], 16)
-                                    if 0 <= temperature_index < len(temperature):
-                                        self._target_temperature = round(float(temperature[temperature_index]))
-                                await self.async_update_ha_state()
+        if msg.topic != self._topic or not msg.payload:
+            return
+        try:
+            payload_dict = json.loads(msg.payload)
+            last_received_command = payload_dict.get("last_received_command")
+            if not last_received_command:
+                return
 
-                except json.JSONDecodeError:
-                    # Log the error as a warning or ignore the message
-                    _LOGGER.warning("Invalid JSON payload received: %s", msg.payload)
+            separated_list = [last_received_command[i:i + 2] for i in range(0, len(last_received_command), 2)]
+            if len(separated_list) >= 5 and separated_list[0] == "08":
+                switch_index = int(separated_list[1], 16)
+                mode_index = int(separated_list[2], 16)
+                speed_index = int(separated_list[4], 16)
+                temperature_index = int(separated_list[3], 16)
+                power = md = temp = fan = None
+                if 0 <= switch_index < len(switch):
+                    power = separated_list[1]
+                    if switch[switch_index].lower() == 'off':
+                        self._hvac_mode = switch[switch_index]
+                if 0 <= mode_index < len(mode):
+                    if switch[switch_index].lower() != 'off':
+                        self._hvac_mode = mode[mode_index]
+                        self._last_on_operation = mode[mode_index]
+                        md = separated_list[2]
+                if 0 <= temperature_index < len(temperature):
+                    if switch[switch_index].lower() != 'off':
+                        self._target_temperature = round(float(temperature[temperature_index]))
+                        temp = separated_list[3]
+                if 0 <= speed_index < len(speed):
+                    if switch[switch_index].lower() != 'off':
+                        self._current_fan_mode = speed[speed_index]
+                        fan = separated_list[4]
+                await self.async_update_ha_state()
+                await set_feedback(self, power, md, temp, fan)
+
+        except json.JSONDecodeError:
+            # Log the error as a warning or ignore the message
+            _LOGGER.warning("Invalid JSON payload received: %s", msg.payload)
 
     async def async_added_to_hass(self):
         """Run when entity about to be added."""
@@ -438,6 +503,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_hvac_mode(self, hvac_mode):
         """Set operation mode."""
+        last_state = self._hvac_mode
         self._hvac_mode = hvac_mode
 
         if not hvac_mode == HVAC_MODE_OFF:
@@ -453,6 +519,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             if self._support_swing == True:
                 await self._controller.send(self._commands[self._hvac_mode.lower()])
             else:
+                if last_state == HVAC_MODE_OFF:
+                    await self._controller.send(self._commands['on'])
+                await asyncio.sleep(self._delay*2)
                 await self._controller.send(self._commands[self._hvac_mode.lower()])
         else:
             await self.send_command()

@@ -7,6 +7,7 @@ import json
 from homeassistant.const import ATTR_ENTITY_ID
 from . import Helper
 from .broadlink2tuya import *
+import asyncio
 _LOGGER = logging.getLogger(__name__)
 
 BROADLINK_CONTROLLER = 'Broadlink'
@@ -98,6 +99,7 @@ class EASYIOTController(AbstractController):
             }
             await self.hass.services.async_call(
                 'mqtt', 'publish', service_data)
+            await asyncio.sleep(self._delay)
         except:
             raise Exception("Error format!")
 

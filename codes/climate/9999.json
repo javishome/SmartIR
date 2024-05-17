@@ -6,7 +6,7 @@
   "supportedController": "Easyiot",
   "commandsEncoding": "Hex",
   "minTemperature": 16.0,
-  "maxTemperature": 31.0,
+  "maxTemperature": 30.0,
   "precision": 1.0,
   "operationModes": [
     "auto",
@@ -44,7 +44,6 @@
     "28": "8601020c00",
     "29": "8601020d00",
     "30": "8601020e00",
-    "31": "8601020f00",
     "auto1": "8601040000",
     "low": "8601040100",
     "mid": "8601040200",
