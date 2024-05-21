@@ -64,51 +64,14 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
     vol.Optional(CONF_POWER_SENSOR_RESTORE_STATE, default=False): cv.boolean
 })
 
-
-async def set_controller(hass, controller_data, unique_id):
+async def set_controller(self):
     """Set controller with given device code."""
-
-    def transform_input(input_string):
-        output = []
-        for i in range(0, len(input_string), 2):
-            output.append(int(input_string[i:i + 2], 16))
-        return output
-
-    def zigbeeUartFrameCalcXOR(msg):
-        xor_result = 0
-        for byte in msg:
-            xor_result ^= byte
-        return xor_result
-
-    try:
-        command_list = []
-        input_string = "8001" + unique_id + "00"
-        output_format = transform_input(input_string)
-        checksum = zigbeeUartFrameCalcXOR(output_format)
-        input_string += hex(checksum)[2:] #set a new AC
-        input_string1 = "820100000083" #enable a feedback function
-        command = "{\"send_command\": \"" + input_string + "\"}"
-        command1 = "{\"send_command\": \"" + input_string1 + "\"}"
-
-        command_list.append(command)
-        command_list.append(command1)
-
-        for c in command_list:
-            service_data = {
-                'topic': controller_data,
-                'payload': c
-            }
-            await hass.services.async_call(
-                'mqtt', 'publish', service_data)
-    except Exception as e:
-        _LOGGER.error(f"Error setting controller: {e}")
-
-async def set_feedback(self, power, mode, temp, fan):
-    def transform_input(input_string):
-        output = []
-        for i in range(0, len(input_string), 2):
-            output.append(int(input_string[i:i + 2], 16))
-        return output
+    
+    def create_command(command_str):
+        output = [int(command_str[i:i + 2], 16) for i in range(0, len(command_str), 2)]
+        checksum = zigbeeUartFrameCalcXOR(output)
+        command_str += f"{checksum:02x}"
+        return {"send_command": command_str}
 
     def zigbeeUartFrameCalcXOR(msg):
         xor_result = 0
@@ -117,50 +80,57 @@ async def set_feedback(self, power, mode, temp, fan):
         return xor_result
 
     try:
-        command_list = []
-        if not power is None:
-            input_string4 = "8f0100" + power + "00"
-            output_format4 = transform_input(input_string4)
-            checksum4 = zigbeeUartFrameCalcXOR(output_format4)
-            input_string4 += hex(checksum4)[2:] #power
-            command4 = "{\"send_command\": \"" + input_string4 + "\"}"
-            command_list.append(command4)
-        
-        if not mode is None:
-            input_string = "8f0101" + mode + "00"
-            output_format = transform_input(input_string)
-            checksum = zigbeeUartFrameCalcXOR(output_format)
-            input_string += hex(checksum)[2:] #mode
-            command = "{\"send_command\": \"" + input_string + "\"}"
-            command_list.append(command)
+        base_command = "8001" + self._unique_id + "00"
+        enable_feedback_command = "8201000000"
+        command_list = [create_command(base_command), create_command(enable_feedback_command)]
 
-        if not temp is None:
-            input_string1 = "8f0102" + temp + "00"
-            output_format1 = transform_input(input_string1)
-            checksum1 = zigbeeUartFrameCalcXOR(output_format1)
-            input_string1 += hex(checksum1)[2:] #temp
-            command1 = "{\"send_command\": \"" + input_string1 + "\"}"
-            command_list.append(command1)
-
-        if not fan is None:
-            input_string2 = "8f0104" + fan + "00"
-            output_format2 = transform_input(input_string2)
-            checksum2 = zigbeeUartFrameCalcXOR(output_format2)
-            input_string2 += hex(checksum2)[2:] #fan
-            command2 = "{\"send_command\": \"" + input_string2 + "\"}"
-            command_list.append(command2)
-
-        for c in command_list:
+        for command in command_list:
             service_data = {
                 'topic': self._controller_data,
-                'payload': c
+                'payload': json.dumps(command)
             }
-            await self.hass.services.async_call(
-                'mqtt', 'publish', service_data)
-            await asyncio.sleep(self._delay)
+            await self.hass.services.async_call('mqtt', 'publish', service_data)
     except Exception as e:
         _LOGGER.error(f"Error setting controller: {e}")
-    
+
+
+async def set_feedback(self, power=None, mode=None, temp=None, fan=None):
+    """Set feedback based on power, mode, temperature, and fan speed."""
+
+    def create_command(prefix, value):
+        command_str = f"8f01{prefix}{value}00"
+        output = [int(command_str[i:i + 2], 16) for i in range(0, len(command_str), 2)]
+        checksum = zigbeeUartFrameCalcXOR(output)
+        command_str += f"{checksum:02x}"
+        return {"send_command": command_str}
+
+    def zigbeeUartFrameCalcXOR(msg):
+        xor_result = 0
+        for byte in msg:
+            xor_result ^= byte
+        return xor_result
+
+    try:
+        command_list = []
+        if power is not None:
+            command_list.append(create_command("00", power))
+        if mode is not None:
+            command_list.append(create_command("01", mode))
+        if temp is not None:
+            command_list.append(create_command("02", temp))
+        if fan is not None:
+            command_list.append(create_command("04", fan))
+
+        for command in command_list:
+            service_data = {
+                'topic': self._controller_data,
+                'payload': json.dumps(command)
+            }
+            await self.hass.services.async_call('mqtt', 'publish', service_data)
+            await asyncio.sleep(self._delay)
+    except Exception as e:
+        _LOGGER.error(f"Error setting feedback: {e}")
+
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
     """Set up the IR Climate platform."""
@@ -276,8 +246,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             self._delay)
         # If controller is EAYIOT, then
         if self._supported_controller == EASYIOT_CONTROLLER:
-            await set_controller(
-                self.hass, self._controller_data, self._unique_id)
+            await set_controller(self)
             await self.async_subscribe_topics()
 
     async def async_subscribe_topics(self):
