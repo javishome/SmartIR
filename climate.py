@@ -28,6 +28,7 @@ DEFAULT_NAME = "SmartIR Climate"
 DEFAULT_DELAY = 0.5
 
 CONF_UNIQUE_ID = 'unique_id'
+CONF_MODEL = 'model'
 CONF_DEVICE_CODE = 'device_code'
 CONF_CONTROLLER_DATA = "controller_data"
 CONF_DELAY = "delay"
@@ -53,6 +54,7 @@ SUPPORT_FLAGS = (
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
     vol.Optional(CONF_UNIQUE_ID): cv.string,
+    vol.Optional(CONF_MODEL): cv.string,
     vol.Optional(CONF_NAME, default=DEFAULT_NAME): cv.string,
     vol.Required(CONF_DEVICE_CODE): cv.positive_int,
     vol.Required(CONF_CONTROLLER_DATA): cv.string,
@@ -80,7 +82,7 @@ async def set_controller(self):
         return xor_result
 
     try:
-        base_command = "8001" + self._unique_id + "00"
+        base_command = "8001" + self._model + "00"
         enable_feedback_command = "8201000000"
         command_list = [create_command(base_command), create_command(enable_feedback_command)]
 
@@ -183,6 +185,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             f"SmartIRClimate init started for device {config.get(CONF_NAME)} supported models {device_data['supportedModels']}")
         self.hass = hass
         self._unique_id = config.get(CONF_UNIQUE_ID)
+        self._model = config.get(CONF_MODEL)
         self._name = config.get(CONF_NAME)
         self._device_code = config.get(CONF_DEVICE_CODE)
         self._controller_data = config.get(CONF_CONTROLLER_DATA)
@@ -340,6 +343,11 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     def unique_id(self):
         """Return a unique ID."""
         return self._unique_id
+
+    @property
+    def model(self):
+        """Return a unique ID."""
+        return self._model
 
     @property
     def name(self):
