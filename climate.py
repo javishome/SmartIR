@@ -92,6 +92,7 @@ async def set_controller(self):
                 'payload': json.dumps(command)
             }
             await self.hass.services.async_call('mqtt', 'publish', service_data)
+            await asyncio.sleep(self._delay)
     except Exception as e:
         _LOGGER.error(f"Error setting controller: {e}")
 
@@ -284,18 +285,21 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                     if switch[switch_index].lower() == 'off':
                         self._hvac_mode = switch[switch_index]
                 if 0 <= mode_index < len(mode):
-                    if switch[switch_index].lower() != 'off':
-                        self._hvac_mode = mode[mode_index]
-                        self._last_on_operation = mode[mode_index]
-                        md = separated_list[2]
+                    if (power is not None):
+                        if (switch[switch_index].lower() != 'off'):
+                            self._hvac_mode = mode[mode_index]
+                            self._last_on_operation = mode[mode_index]
+                            md = separated_list[2]
                 if 0 <= temperature_index < len(temperature):
-                    if switch[switch_index].lower() != 'off':
-                        self._target_temperature = round(float(temperature[temperature_index]))
-                        temp = separated_list[3]
+                    if (power is not None):
+                        if (switch[switch_index].lower() != 'off'):
+                            self._target_temperature = round(float(temperature[temperature_index]))
+                            temp = separated_list[3]
                 if 0 <= speed_index < len(speed):
-                    if switch[switch_index].lower() != 'off':
-                        self._current_fan_mode = speed[speed_index]
-                        fan = separated_list[4]
+                    if (power is not None):
+                        if (switch[switch_index].lower() != 'off'):
+                            self._current_fan_mode = speed[speed_index]
+                            fan = separated_list[4]
                 await self.async_update_ha_state()
                 await set_feedback(self, power, md, temp, fan)
 

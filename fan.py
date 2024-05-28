@@ -29,6 +29,7 @@ DEFAULT_NAME = "SmartIR Fan"
 DEFAULT_DELAY = 0.5
 
 CONF_UNIQUE_ID = 'unique_id'
+CONF_MODEL = 'model'
 CONF_DEVICE_CODE = 'device_code'
 CONF_CONTROLLER_DATA = "controller_data"
 CONF_DELAY = "delay"
@@ -36,16 +37,46 @@ CONF_MQTT = "mqtt"
 CONF_POWER_SENSOR = 'power_sensor'
 
 SPEED_OFF = "off"
+EASYIOT_CONTROLLER = "Easyiot"
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
     vol.Optional(CONF_UNIQUE_ID): cv.string,
+    vol.Optional(CONF_MODEL): cv.string,
     vol.Optional(CONF_NAME, default=DEFAULT_NAME): cv.string,
     vol.Required(CONF_DEVICE_CODE): cv.positive_int,
     vol.Required(CONF_CONTROLLER_DATA): cv.string,
-    vol.Optional(CONF_DELAY, default=DEFAULT_DELAY): cv.string,
-        vol.Optional(CONF_MQTT, default=False):cv.boolean,
+    vol.Optional(CONF_DELAY, default=DEFAULT_DELAY): cv.positive_float,
+    vol.Optional(CONF_MQTT, default=False):cv.boolean,
     vol.Optional(CONF_POWER_SENSOR): cv.entity_id
 })
+
+async def set_controller(self):
+    """Set controller with given device code."""
+    
+    def create_command(command_str):
+        output = [int(command_str[i:i + 2], 16) for i in range(0, len(command_str), 2)]
+        checksum = zigbeeUartFrameCalcXOR(output)
+        command_str += f"{checksum:02x}"
+        return {"send_command": command_str}
+
+    def zigbeeUartFrameCalcXOR(msg):
+        xor_result = 0
+        for byte in msg:
+            xor_result ^= byte
+        return xor_result
+
+    try:
+        base_command = "8005" + self._model + "00"
+        command_list = [create_command(base_command)]
+
+        for command in command_list:
+            service_data = {
+                'topic': self._controller_data,
+                'payload': json.dumps(command)
+            }
+            await self.hass.services.async_call('mqtt', 'publish', service_data)
+    except Exception as e:
+        _LOGGER.error(f"Error setting controller: {e}")
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
     """Set up the IR Fan platform."""
@@ -91,6 +122,7 @@ class SmartIRFan(FanEntity, RestoreEntity):
     def __init__(self, hass, config, device_data):
         self.hass = hass
         self._unique_id = config.get(CONF_UNIQUE_ID)
+        self._model = config.get(CONF_MODEL)
         self._name = config.get(CONF_NAME)
         self._device_code = config.get(CONF_DEVICE_CODE)
         self._controller_data = config.get(CONF_CONTROLLER_DATA)
@@ -124,17 +156,23 @@ class SmartIRFan(FanEntity, RestoreEntity):
             self._support_flags = (
                 self._support_flags | SUPPORT_OSCILLATE)
 
-
         self._temp_lock = asyncio.Lock()
         self._on_by_remote = False
+        self._last_state = STATE_OFF
 
-        #Init the IR/RF controller
+        self.hass.async_create_task(self.async_initialize_controller())
+
+    async def async_initialize_controller(self):
+        # Init the IR/RF controller
         self._controller = get_controller(
             self.hass,
-            self._supported_controller, 
+            self._supported_controller,
             self._commands_encoding,
             self._controller_data,
             self._delay)
+        # If controller is EAYIOT, then
+        if self._supported_controller == EASYIOT_CONTROLLER:
+            await set_controller(self)
 
     async def async_added_to_hass(self):
         """Run when entity about to be added."""
@@ -157,12 +195,17 @@ class SmartIRFan(FanEntity, RestoreEntity):
 
             if self._power_sensor:
                 async_track_state_change(self.hass, self._power_sensor, 
-                                         self._async_power_sensor_changed)
+                                        self._async_power_sensor_changed)
 
     @property
     def unique_id(self):
         """Return a unique ID."""
         return self._unique_id
+
+    @property
+    def model(self):
+        """Return a unique ID."""
+        return self._model
 
     @property
     def name(self):
@@ -225,7 +268,7 @@ class SmartIRFan(FanEntity, RestoreEntity):
     async def async_set_percentage(self, percentage: int):
         """Set the desired speed for the fan."""
         if (percentage == 0):
-             self._speed = SPEED_OFF
+            self._speed = SPEED_OFF
         else:
             self._speed = percentage_to_ordered_list_item(
                 self._speed_list, percentage)
@@ -252,13 +295,11 @@ class SmartIRFan(FanEntity, RestoreEntity):
 
         await self.async_update_ha_state()
 
-    async def async_turn_on(self, percentage: int = None, **kwargs):
+    async def async_turn_on(self, percentage: int = None, preset_mode: str = None, **kwargs):
         """Turn on the fan."""
         if percentage is None:
             percentage = ordered_list_item_to_percentage(
                 self._speed_list, self._last_on_speed or self._speed_list[0])
-
-        await self.async_set_percentage(percentage)
 
     async def async_turn_off(self):
         """Turn off the fan."""
@@ -270,18 +311,21 @@ class SmartIRFan(FanEntity, RestoreEntity):
             speed = self._speed
             direction = self._direction or 'default'
             oscillating = self._oscillating
-
-            if speed.lower() == SPEED_OFF:
-                command = self._commands['off']
-            elif oscillating:
-                command = self._commands['oscillate']
-            else:
-                command = self._commands[direction][speed] 
-
+            last_state = self._last_state
             try:
-                await self._controller.send(command)
+                if speed.lower() == SPEED_OFF:
+                    await self._controller.send(self._commands['off'])
+                elif oscillating:
+                    await self._controller.send(self._commands['oscillate'])
+                else:
+                    if (self._supported_controller == EASYIOT_CONTROLLER) and last_state.lower() == SPEED_OFF:
+                        await self._controller.send(self._commands['on'])
+                        await asyncio.sleep(self._delay*2)
+                    await self._controller.send(self._commands[direction][speed])
             except Exception as e:
                 _LOGGER.exception(e)
+            finally:
+                self._last_state = self.state
 
     async def _async_power_sensor_changed(self, entity_id, old_state, new_state):
         """Handle power sensor changes."""
