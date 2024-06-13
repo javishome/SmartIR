@@ -72,27 +72,9 @@ class EASYIOTController(AbstractController):
                             "by the easyiot controller.")
     async def send(self, command):
         """Send a command."""
-
-        def transform_input(input_string):
-            output = []
-            for i in range(0, len(input_string), 2):
-                output.append(int(input_string[i:i + 2], 16))  # Convert hexadecimal string to integer
-            return output
-
-        def zigbeeUartFrameCalcXOR(msg):
-            xor_result = 0
-            for byte in msg:
-                xor_result ^= byte
-            return xor_result
-
         try:
             # set a command
-            input_string = command
-            output_format = transform_input(input_string)
-            checksum = zigbeeUartFrameCalcXOR(output_format)
-            input_string += hex(checksum)[2:]
-
-            command = "{\"send_command\": \"" + input_string + "\"}"
+            command = "{\"send_command\": \"" + command + "\"}"
             service_data = {
                 'topic': self._controller_data,
                 'payload': command
