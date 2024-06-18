@@ -28,6 +28,7 @@ DEFAULT_NAME = "SmartIR Climate"
 DEFAULT_DELAY = 0.5
 
 CONF_UNIQUE_ID = 'unique_id'
+CONF_MODEL = 'model'
 CONF_DEVICE_CODE = 'device_code'
 CONF_CONTROLLER_DATA = "controller_data"
 CONF_DELAY = "delay"
@@ -53,6 +54,7 @@ SUPPORT_FLAGS = (
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
     vol.Optional(CONF_UNIQUE_ID): cv.string,
+    vol.Optional(CONF_MODEL): cv.string,
     vol.Optional(CONF_NAME, default=DEFAULT_NAME): cv.string,
     vol.Required(CONF_DEVICE_CODE): cv.positive_int,
     vol.Required(CONF_CONTROLLER_DATA): cv.string,
@@ -80,7 +82,7 @@ async def set_controller(self):
         return xor_result
 
     try:
-        base_command = "8001" + self._unique_id + "00"
+        base_command = "8001" + self._model + "00"
         enable_feedback_command = "8201000000"
         command_list = [create_command(base_command), create_command(enable_feedback_command)]
 
@@ -90,6 +92,7 @@ async def set_controller(self):
                 'payload': json.dumps(command)
             }
             await self.hass.services.async_call('mqtt', 'publish', service_data)
+            await asyncio.sleep(self._delay)
     except Exception as e:
         _LOGGER.error(f"Error setting controller: {e}")
 
@@ -183,6 +186,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             f"SmartIRClimate init started for device {config.get(CONF_NAME)} supported models {device_data['supportedModels']}")
         self.hass = hass
         self._unique_id = config.get(CONF_UNIQUE_ID)
+        self._model = config.get(CONF_MODEL)
         self._name = config.get(CONF_NAME)
         self._device_code = config.get(CONF_DEVICE_CODE)
         self._controller_data = config.get(CONF_CONTROLLER_DATA)
@@ -281,18 +285,21 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                     if switch[switch_index].lower() == 'off':
                         self._hvac_mode = switch[switch_index]
                 if 0 <= mode_index < len(mode):
-                    if switch[switch_index].lower() != 'off':
-                        self._hvac_mode = mode[mode_index]
-                        self._last_on_operation = mode[mode_index]
-                        md = separated_list[2]
+                    if (power is not None):
+                        if (switch[switch_index].lower() != 'off'):
+                            self._hvac_mode = mode[mode_index]
+                            self._last_on_operation = mode[mode_index]
+                            md = separated_list[2]
                 if 0 <= temperature_index < len(temperature):
-                    if switch[switch_index].lower() != 'off':
-                        self._target_temperature = round(float(temperature[temperature_index]))
-                        temp = separated_list[3]
+                    if (power is not None):
+                        if (switch[switch_index].lower() != 'off'):
+                            self._target_temperature = round(float(temperature[temperature_index]))
+                            temp = separated_list[3]
                 if 0 <= speed_index < len(speed):
-                    if switch[switch_index].lower() != 'off':
-                        self._current_fan_mode = speed[speed_index]
-                        fan = separated_list[4]
+                    if (power is not None):
+                        if (switch[switch_index].lower() != 'off'):
+                            self._current_fan_mode = speed[speed_index]
+                            fan = separated_list[4]
                 await self.async_update_ha_state()
                 await set_feedback(self, power, md, temp, fan)
 
@@ -340,6 +347,11 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     def unique_id(self):
         """Return a unique ID."""
         return self._unique_id
+
+    @property
+    def model(self):
+        """Return a unique ID."""
+        return self._model
 
     @property
     def name(self):
@@ -518,7 +530,22 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
         if not self._hvac_mode.lower() == HVAC_MODE_OFF:
             if self._supported_controller == EASYIOT_CONTROLLER:
-                await self._controller.send(self._commands[self._current_swing_mode.lower()])
+                if self._current_swing_mode.lower() == "auto":
+                    await self._controller.send(self._commands['swing_auto'])
+                elif self._current_swing_mode.lower() == "top":
+                    await self._controller.send(self._commands['swing_top'])
+                elif self._current_swing_mode.lower() == "high":
+                    await self._controller.send(self._commands['swing_high'])
+                elif self._current_swing_mode.lower() == "medium":
+                    await self._controller.send(self._commands['swing_mid'])
+                elif self._current_swing_mode.lower() == "low":
+                    await self._controller.send(self._commands['swing_low'])
+                elif self._current_swing_mode.lower() == "on":
+                    await self._controller.send(self._commands['swing_on'])
+                elif self._current_swing_mode.lower() == "off":
+                    await self._controller.send(self._commands['swing_off'])
+                else:
+                    await self._controller.send(self._commands['swing_bottom'])
             else:
                 await self.send_command()
 
