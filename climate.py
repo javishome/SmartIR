@@ -497,13 +497,10 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 # self.async_write_ha_state()
                 await self.async_update_ha_state()
                 return
-            if self._support_swing == True:
-                await self._controller.send(self._commands[self._hvac_mode.lower()])
-            else:
-                if last_state == HVAC_MODE_OFF:
-                    await self._controller.send(self._commands['on'])
-                await asyncio.sleep(self._delay*2)
-                await self._controller.send(self._commands[self._hvac_mode.lower()])
+            if last_state == HVAC_MODE_OFF:
+                await self._controller.send(self._commands['on'])
+            await asyncio.sleep(self._delay*2)
+            await self._controller.send(self._commands[self._hvac_mode.lower()])
         else:
             await self.send_command()
 
