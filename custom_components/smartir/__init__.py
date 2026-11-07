@@ -37,7 +37,7 @@ UPDATE_BRANCHES = [DEFAULT_BRANCH]
 CODES_BASE_URL = (
     "https://raw.githubusercontent.com/"
     "javishome/SmartIR/" + DEFAULT_BRANCH + "/"
-    "custom_components/smartir/codes/")
+    "codes/")
 COMPONENT_ABS_DIR = os.path.dirname(
     os.path.abspath(__file__))
 
