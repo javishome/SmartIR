@@ -5,12 +5,12 @@
   "dependencies": [],
   "codeowners": ["@smartHomeHub"],
   "requirements": ["aiofiles>=0.6.0"],
-  "homeassistant": "2024.10.0",
-  "version": "1.18.1",
+  "homeassistant": "2026.11.0",
+  "version": "1.18.2",
   "config_flow": true,
   "updater": {
-    "version": "1.18.1",
-    "releaseNotes": "-- Removes legacy imports to the fan component",
+    "version": "1.18.2",
+    "releaseNotes": "-- Merge upstream 1.18.2 (HA 2026.11) into Javis fork with Easyiot support",
     "files": [
       "__init__.py",
       "climate.py",
