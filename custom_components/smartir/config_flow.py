@@ -1,7 +1,7 @@
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
-from . import DOMAIN, CONF_CHECK_UPDATES, CONF_UPDATE_BRANCH
+from . import DOMAIN, CONF_CHECK_UPDATES, CONF_UPDATE_BRANCH, DEFAULT_BRANCH, UPDATE_BRANCHES
 
 class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Xử lý config flow cho SmartIR."""
@@ -19,7 +19,7 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Cập nhật: Default Check Updates = False
         data_schema = vol.Schema({
             vol.Optional(CONF_CHECK_UPDATES, default=False): bool,
-            vol.Optional(CONF_UPDATE_BRANCH, default='master'): vol.In(['master', 'rc']),
+            vol.Optional(CONF_UPDATE_BRANCH, default=DEFAULT_BRANCH): vol.In(UPDATE_BRANCHES),
         })
 
         return self.async_show_form(
@@ -43,12 +43,14 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
             CONF_CHECK_UPDATES, self.config_entry.data.get(CONF_CHECK_UPDATES, False)
         )
         current_branch = self.config_entry.options.get(
-            CONF_UPDATE_BRANCH, self.config_entry.data.get(CONF_UPDATE_BRANCH, 'master')
+            CONF_UPDATE_BRANCH, self.config_entry.data.get(CONF_UPDATE_BRANCH, DEFAULT_BRANCH)
         )
+        if current_branch not in UPDATE_BRANCHES:
+            current_branch = DEFAULT_BRANCH
 
         data_schema = vol.Schema({
             vol.Optional(CONF_CHECK_UPDATES, default=current_check): bool,
-            vol.Optional(CONF_UPDATE_BRANCH, default=current_branch): vol.In(['master', 'rc']),
+            vol.Optional(CONF_UPDATE_BRANCH, default=current_branch): vol.In(UPDATE_BRANCHES),
         })
 
         return self.async_show_form(step_id="init", data_schema=data_schema)

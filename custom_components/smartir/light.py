@@ -22,7 +22,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
-from . import COMPONENT_ABS_DIR, Helper
+from . import COMPONENT_ABS_DIR, CODES_BASE_URL, Helper
 from .controller import get_controller
 
 _LOGGER = logging.getLogger(__name__)
@@ -80,11 +80,7 @@ async def async_setup_platform(
         )
 
         try:
-            codes_source = (
-                "https://raw.githubusercontent.com/"
-                "javishome/SmartIR/master/"
-                "codes/light/{}.json"
-            )
+            codes_source = CODES_BASE_URL + "light/{}.json"
 
             await Helper.downloader(
                 codes_source.format(device_code),

@@ -1,8 +1,7 @@
 {
   "manufacturer": "Haier",
   "supportedModels": [
-    "HSU12Xc7-W",
-    "2XC7-G"
+    "Unknown"
   ],
   "supportedController": "Broadlink",
   "commandsEncoding": "Base64",

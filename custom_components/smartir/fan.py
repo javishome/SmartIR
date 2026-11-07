@@ -19,7 +19,7 @@ from homeassistant.util.percentage import (
     ordered_list_item_to_percentage,
     percentage_to_ordered_list_item
 )
-from . import COMPONENT_ABS_DIR, Helper
+from . import COMPONENT_ABS_DIR, CODES_BASE_URL, Helper
 from .controller import get_controller
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,9 +94,7 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
                         "try to download it from the GitHub repo.")
 
         try:
-            codes_source = ("https://raw.githubusercontent.com/"
-                            "javishome/SmartIR/master/"
-                            "codes/fan/{}.json")
+            codes_source = CODES_BASE_URL + "fan/{}.json"
 
             await Helper.downloader(codes_source.format(device_code), device_json_path)
         except Exception:

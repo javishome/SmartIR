@@ -15,7 +15,7 @@ from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
-from . import COMPONENT_ABS_DIR, Helper
+from . import COMPONENT_ABS_DIR, CODES_BASE_URL, Helper
 from .controller import get_controller
 from homeassistant.components.mqtt import async_subscribe
 
@@ -153,9 +153,7 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
                         "try to download it from the GitHub repo.")
 
         try:
-            codes_source = ("https://raw.githubusercontent.com/"
-                            "javishome/SmartIR/master/"
-                            "codes/climate/{}.json")
+            codes_source = CODES_BASE_URL + "climate/{}.json"
 
             await Helper.downloader(codes_source.format(device_code), device_json_path)
         except Exception:

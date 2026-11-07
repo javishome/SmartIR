@@ -30,6 +30,14 @@ REMOTE_BASE_URL = (
     "https://raw.githubusercontent.com/"
     "javishome/SmartIR/{}/"
     "custom_components/smartir/")
+# Javis fork: never pull code from upstream-tracking branches (master/rc),
+# they do not contain the Easyiot controller or the fork's codebooks.
+DEFAULT_BRANCH = 'v2026.11.0'
+UPDATE_BRANCHES = [DEFAULT_BRANCH]
+CODES_BASE_URL = (
+    "https://raw.githubusercontent.com/"
+    "javishome/SmartIR/" + DEFAULT_BRANCH + "/"
+    "custom_components/smartir/codes/")
 COMPONENT_ABS_DIR = os.path.dirname(
     os.path.abspath(__file__))
 
@@ -39,10 +47,13 @@ CONF_UPDATE_BRANCH = 'update_branch'
 CONFIG_SCHEMA = vol.Schema({
     DOMAIN: vol.Schema({
         vol.Optional(CONF_CHECK_UPDATES, default=False): cv.boolean,
-        vol.Optional(CONF_UPDATE_BRANCH, default='master'): vol.In(
-            ['master', 'rc'])
+        vol.Optional(CONF_UPDATE_BRANCH, default=DEFAULT_BRANCH): cv.string
     })
 }, extra=vol.ALLOW_EXTRA)
+
+def _safe_branch(branch):
+    """Map old 'master'/'rc' settings to the fork branch."""
+    return branch if branch in UPDATE_BRANCHES else DEFAULT_BRANCH
 
 async def async_setup(hass: HomeAssistant, config: ConfigType):
     """Set up the SmartIR component via YAML."""
@@ -51,7 +62,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType):
     if DOMAIN in config:
         conf = config[DOMAIN]
         check_updates = conf.get(CONF_CHECK_UPDATES, False)
-        update_branch = conf.get(CONF_UPDATE_BRANCH, 'master')
+        update_branch = _safe_branch(conf.get(CONF_UPDATE_BRANCH))
         await _setup_shared(hass, check_updates, update_branch)
         
     return True
@@ -63,7 +74,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     config = entry.options if entry.options else entry.data
     
     check_updates = config.get(CONF_CHECK_UPDATES, False)
-    update_branch = config.get(CONF_UPDATE_BRANCH, 'master')
+    update_branch = _safe_branch(config.get(CONF_UPDATE_BRANCH))
 
     await _setup_shared(hass, check_updates, update_branch)
 
