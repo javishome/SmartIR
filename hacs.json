@@ -1,5 +1,7 @@
 {
   "name": "SmartIR",
   "homeassistant": "2024.10.0",
-  "persistent_directory": "codes"
+  "persistent_directory": "codes",
+  "zip_release": true,
+  "filename": "smartir.zip"
 }

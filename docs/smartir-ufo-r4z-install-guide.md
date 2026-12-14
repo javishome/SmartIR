@@ -14,19 +14,22 @@ Tài liệu dành cho **kỹ thuật viên JAVIS và đại lý** khi triển kh
 ### Yêu cầu phiên bản & môi trường
 | Thành phần | Yêu cầu tối thiểu | Lưu ý quan trọng |
 |---|---|---|
-| **Home Assistant** | `>= 2024.12.0` (SmartIR `1.18.1.post5`) | Đã cài và kết nối **MQTT integration** tới Mosquitto broker trên HC. |
+| **Home Assistant** | **`>= 2024.10.0`** (SmartIR `2026.12.0`, chạy tới `2026.11+`) | Đã cài và kết nối **MQTT integration** tới Mosquitto broker trên HC. |
 | **Zigbee2MQTT (Z2M)** | **`>= 2.14.3`** (`zigbee-herdsman-converters >= 26.125.0`) | Phải có `learned_ir_timings` và `ir_emitter`. **Không dùng bản Z2M `2.14.1` cũ** vì thiếu hai hàm này và sẽ báo lỗi `e.learned_ir_timings is not a function`. |
 | **Thời gian hệ thống (NTP)** | HA & Z2M đồng bộ giờ | Nếu HA và Z2M lệch giờ quá `5 giây`, SmartIR sẽ bỏ qua gói RX từ remote vì coi là timestamp cũ/không hợp lệ. |
 
 ### Bộ file triển khai cần chuẩn bị
-- Thư mục integration: `custom_components/smartir/`
-- External converter cho Z2M: [tools/z2m/ufo-r4z-learn-stop.mjs](../tools/z2m/ufo-r4z-learn-stop.mjs)
+- **Qua HACS (khuyến nghị):** Tải bản phát hành mới nhất (`smartir.zip`) trực tiếp từ **HACS → SmartIR** (GitHub `javishome/SmartIR`), đã đóng gói sẵn toàn bộ `custom_components/smartir/` và `codes_builtin.zip`.
+- **Hoặc copy thủ công:** Thư mục integration `custom_components/smartir/` (gồm `codes_builtin.zip`).
+- External converter cho Z2M: [tools/z2m/ufo-r4z-learn-stop.mjs](../tools/z2m/ufo-r4z-learn-stop.mjs) (có đính kèm sẵn trong GitHub Release assets).
+
+> **Tách biệt thư viện sẵn và mã học mới (HC Tool):** Toàn bộ 519 codebook mặc định nằm trong `custom_components/smartir/codes_builtin.zip` và tự cập nhật theo bản phát hành SmartIR. Các bộ mã điều hòa, TV, quạt do **JAVIS HC Tool** học thêm nằm riêng tại `/config/custom_components/smartir/codes/` (được HACS giữ lại qua `persistent_directory: "codes"`) và luôn được ưu tiên đọc trước.
 
 ### Nguyên tắc bắt buộc khi cấu hình
 1. **Cấu hình điều hòa UFO-R4Z hoàn toàn trên giao diện HA (UI Config Flow)** — **không** khai báo YAML (`climate: - platform: smartir`) cho UFO-R4Z.
 2. Các cấu hình SmartIR cũ (Broadlink, EasyIOT, Xiaomi, LOOKin, MQTT...) đang chạy qua YAML vẫn giữ nguyên hoạt động bình thường.
 3. **1 bộ UFO-R4Z ↔ 1 điều hòa SmartIR** (khớp duy nhất 1 MQTT base topic).
-4. **Không** chạy song song automation, Node-RED hoặc script khác tự gửi `learn_ir_code` vào cùng bộ UFO-R4Z khi SmartIR đang quản lý thiết bị đó.
+4. **Không** chạy song song automation, Node-RED hoặc script khác tự gửi `learn_ir_code` vào cùng bộ UFO-R4Z khi SmartIR đang quản lý thiết bị đó. Nếu dùng **HC Tool** để học một bộ remote IR mới trên UFO-R4Z đang bật phản hồi, hãy gọi service **`smartir.set_feedback_pause`** (`paused: true`) trước khi học và gọi lại với `paused: false` sau khi học xong (có `timeout` mặc định `300s` tự khôi phục an toàn; kiểm tra trạng thái qua attribute `feedback_paused` trên entity `climate.*`).
 
 ---
 

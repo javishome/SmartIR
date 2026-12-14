@@ -1,0 +1,42 @@
+image: python:3.12-slim
+
+clone:
+  depth: full
+
+definitions:
+  steps:
+    - step: &sync-to-github
+        name: Validate & Sync to GitHub
+        script:
+          - |
+            if ! command -v git >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1; then
+              apt-get update && apt-get install -y --no-install-recommends git openssh-client && rm -rf /var/lib/apt/lists/*
+            fi
+          - python3 -m compileall -q custom_components/smartir
+          - python3 tools/build_codes_bundle.py verify --bundle custom_components/smartir/codes_builtin.zip
+          - python3 tools/test_smartir_bundle.py
+          - python3 tools/test_deploy_smartir.py
+          - |
+            if [ -n "${BITBUCKET_TAG:-}" ]; then
+              TARGET_REFSPEC="refs/tags/${BITBUCKET_TAG}:refs/tags/${BITBUCKET_TAG}"
+            elif [ "${BITBUCKET_BRANCH:-}" = "dev" ] || [ "${BITBUCKET_BRANCH:-}" = "master" ]; then
+              TARGET_REFSPEC="HEAD:refs/heads/${BITBUCKET_BRANCH}"
+            else
+              echo "Unsupported ref for GitHub sync" >&2
+              exit 1
+            fi
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            ssh-keygen -F github.com >/dev/null 2>&1 || ssh-keyscan -t ed25519,rsa github.com >> ~/.ssh/known_hosts
+            git remote remove github 2>/dev/null || true
+            git remote add github "${GITHUB_REPO_URL:-git@github.com:javishome/SmartIR.git}"
+            git push github "${TARGET_REFSPEC}"
+
+pipelines:
+  branches:
+    dev:
+      - step: *sync-to-github
+    master:
+      - step: *sync-to-github
+  tags:
+    "v*":
+      - step: *sync-to-github

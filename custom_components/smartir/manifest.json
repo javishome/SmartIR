@@ -1,40 +1,19 @@
 {
   "domain": "smartir",
   "name": "SmartIR",
-  "documentation": "https://bitbucket.org/javisco/71_smartir",
-  "dependencies": [],
-  "codeowners": [
-    "@smartHomeHub"
+  "after_dependencies": [
+    "mqtt"
   ],
+  "codeowners": [
+    "@javishome"
+  ],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/javishome/SmartIR",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/javishome/SmartIR/issues",
   "requirements": [
     "aiofiles>=0.6.0"
   ],
-  "homeassistant": "2024.12.0",
-  "version": "1.18.1.post5",
-  "config_flow": true,
-  "updater": {
-    "version": "1.18.1.post5",
-    "releaseNotes": "JAVIS full SmartIR 1692 mode/fan test matrix for UFO-R4Z; in-place updater disabled",
-    "files": [
-      "__init__.py",
-      "climate.py",
-      "media_player.py",
-      "fan.py",
-      "light.py",
-      "controller.py",
-      "manifest.json",
-      "services.yaml",
-      "broadlink2tuya.py",
-      "config_flow.py",
-      "ir_matcher.py",
-      "ir_profile.py",
-      "zs06.py",
-      "strings.json",
-      "translations/en.json",
-      "translations/vi.json"
-    ]
-  },
-  "after_dependencies": [
-    "mqtt"
-  ]
+  "version": "2026.12.0"
 }

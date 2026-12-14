@@ -73,9 +73,13 @@ class ZS06Controller(AbstractController):
         self.last_timestamp = 0
         self.last_arm = 0
         self.arm_task = None
+        self.feedback_paused = False
+        self.pause_timer = None
+        self.pause_until = None
+        self.state_changed = None
 
     async def async_start(self, profile, apply, *, feedback=False, apply_matches=True, guard=2.0, stop_wait=0.5,
-                          probe_apply=None, rearm_delay=None, converter_auto_rearm=False):
+                          probe_apply=None, rearm_delay=None, converter_auto_rearm=False, state_changed=None):
         if not self.closed:
             return
         owners = self.hass.data.setdefault("smartir_zs06", {})
@@ -94,6 +98,7 @@ class ZS06Controller(AbstractController):
         self.closed = False
         self.profile, self.apply, self.feedback, self.apply_matches = profile, apply, feedback, apply_matches
         self.probe_apply = probe_apply
+        self.state_changed = state_changed
         self.guard, self.stop_wait = guard, stop_wait
         self.started = time.time()
         try:
@@ -137,8 +142,26 @@ class ZS06Controller(AbstractController):
             self.timer.cancel()
             self.timer = None
 
+    def _cancel_pause_timer(self):
+        if self.pause_timer:
+            self.pause_timer.cancel()
+            self.pause_timer = None
+
+    def _notify_state_changed(self):
+        if self.state_changed is not None:
+            self.state_changed()
+
+    def _pause_timeout_due(self):
+        self.pause_timer = None
+        self._task(self._resume_from_timeout())
+
+    async def _resume_from_timeout(self):
+        if self.feedback_paused and not self.closed:
+            _LOGGER.warning("ZS06 feedback pause timed out for %s; resuming", self.topic)
+            await self.async_set_feedback_pause(False)
+
     def _schedule_arm(self, delay):
-        if self.closed or not self.connected or not self.feedback or self.busy:
+        if self.closed or not self.connected or not self.feedback or self.busy or self.feedback_paused:
             return
         self._cancel_timer()
         delay = max(0.0, delay, self.guard_until - time.monotonic())
@@ -161,7 +184,7 @@ class ZS06Controller(AbstractController):
     async def _arm(self):
         try:
             async with self.lock:
-                if not self.closed and self.connected and self.feedback and not self.busy:
+                if not self.closed and self.connected and self.feedback and not self.busy and not self.feedback_paused:
                     if self.converter_auto_rearm:
                         await self._publish({"auto_rearm_after_rx": "ON"})
                     await self._publish({"learn_ir_code": "ON"})
@@ -177,6 +200,9 @@ class ZS06Controller(AbstractController):
     @callback
     def _receive(self, msg):
         if self.closed or not self.connected or msg.topic != self.topic:
+            return
+        if self.feedback_paused:
+            self.stats["paused_suppressed"] += 1
             return
         if msg.retain:
             self.stats["retained"] += 1
@@ -262,8 +288,56 @@ class ZS06Controller(AbstractController):
             raise ValueError("capture timeout: expected 0..300 seconds")
         return await self._transaction(timeout=timeout)
 
+    async def async_set_feedback_pause(self, paused: bool, timeout: float = 300.0):
+        """Pause or resume continuous UFO-R4Z feedback for external HC Tool IR learning."""
+        if not isinstance(paused, bool):
+            raise ValueError("paused: expected bool")
+        if paused and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 5 <= timeout <= 1800):
+            raise ValueError("timeout: expected 5..1800 seconds")
+        if self.closed:
+            raise HomeAssistantError("IR controller is closed")
+        if paused:
+            if self.busy:
+                raise HomeAssistantError("IR controller is busy; retry after current operation")
+            async with self.lock:
+                if self.closed:
+                    raise HomeAssistantError("IR controller is closed")
+                if self.busy:
+                    raise HomeAssistantError("IR controller is busy; retry after current operation")
+                self.feedback_paused = True
+                self._cancel_timer()
+                self._cancel_pause_timer()
+                if self.connected:
+                    try:
+                        if self.converter_auto_rearm:
+                            await self._publish({"auto_rearm_after_rx": "OFF"})
+                        await self._publish({"learn_ir_code": "OFF"})
+                    except Exception:
+                        self.feedback_paused = False
+                        if self.feedback and not self.busy:
+                            self._schedule_arm(0)
+                        self._notify_state_changed()
+                        raise
+                self.pause_timer = asyncio.get_running_loop().call_later(timeout, self._pause_timeout_due)
+                self.pause_until = datetime.fromtimestamp(time.time() + timeout, timezone.utc).isoformat()
+                self.stats["pause_enabled"] += 1
+                self._notify_state_changed()
+            return
+
+        async with self.lock:
+            self._cancel_pause_timer()
+            self.pause_until = None
+            self.feedback_paused = False
+            self.started = time.time()  # ignore frames captured during external learning
+            self.stats["pause_resumed"] += 1
+            if self.connected and self.feedback and not self.busy:
+                self._schedule_arm(0)
+            self._notify_state_changed()
+
     async def _transaction(self, *, tx=None, state=None, timeout=30):
         # Reject competing operations instead of queuing stale commands/captures.
+        if self.feedback_paused:
+            raise HomeAssistantError("IR controller is paused for external learning")
         if self.busy or self.closed or not self.connected or time.monotonic() < self.guard_until:
             raise HomeAssistantError("IR controller is busy or disconnected")
         self.busy = True
@@ -318,7 +392,10 @@ class ZS06Controller(AbstractController):
         if self.closed:
             return
         self.closed = True
+        self.feedback_paused = False
+        self.pause_until = None
         self._cancel_timer()
+        self._cancel_pause_timer()
         for unsubscribe in self.unsubscribers:
             unsubscribe()
         self.unsubscribers.clear()
@@ -338,3 +415,4 @@ class ZS06Controller(AbstractController):
         if owners.get(self.topic) is self:
             del owners[self.topic]
         self.apply = None
+        self.state_changed = None

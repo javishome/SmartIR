@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from .ir_matcher import compile_references, match, state_key
 from .broadlink2tuya import encode_ir, get_raw_from_broadlink
+from .codes_loader import list_climate_catalog, load_codebook_text
 
 CONTROLLER = "Zigbee2MQTT-ZS06"
 MAX_BYTES = 2_000_000
@@ -20,19 +21,7 @@ HA_MODES = {"cool", "heat", "auto", "heat_cool", "dry", "fan_only"}
 
 def bundled_catalog():
     """Small UI catalog; only TX formats the ZS06 can send today."""
-    catalog = []
-    for path in sorted((Path(__file__).parent / "codes" / "climate").glob("*.json"), key=lambda item: int(item.stem)):
-        try:
-            source = json.loads(path.read_bytes())
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if (source.get("supportedController"), source.get("commandsEncoding")) != ("Broadlink", "Base64"):
-            continue
-        manufacturer = source.get("manufacturer")
-        if isinstance(manufacturer, str) and manufacturer:
-            catalog.append({"device_code": int(path.stem), "manufacturer": manufacturer,
-                            "models": tuple(source.get("supportedModels", ()))})
-    return catalog
+    return list_climate_catalog()
 
 
 def _codebook_leaves(commands):
@@ -85,11 +74,10 @@ def compile_broadlink_codebook(code):
     """Compile one bundled Broadlink codebook; decoded TX is candidate-only."""
     if type(code) != int or code <= 0:
         raise ValueError("experimentalRxCodebook: expected positive integer")
-    path = Path(__file__).parent / "codes" / "climate" / f"{code}.json"
-    try:
-        source = json.loads(path.read_text())
-    except FileNotFoundError as err:
-        raise ValueError(f"experimentalRxCodebook: code {code} not found") from err
+    raw_text = load_codebook_text("climate", code)
+    if raw_text is None:
+        raise ValueError(f"experimentalRxCodebook: code {code} not found")
+    source = json.loads(raw_text)
     if source.get("supportedController") != "Broadlink" or source.get("commandsEncoding") != "Base64":
         raise ValueError("experimentalRxCodebook: expected Broadlink Base64 library")
     references, invalid = [], []

@@ -1,4 +1,43 @@
 check_updates:
+  name: Check updates
   description: Check for SmartIR updates (informational only).
 update_component:
-  description: Disabled in the JAVIS feedback fork. Install a reviewed bundle manually.
+  name: Update component
+  description: Disabled in the JAVIS feedback fork. Update via HACS or install a reviewed bundle.
+set_feedback_pause:
+  name: Pause or resume UFO-R4Z feedback
+  description: Temporarily pause continuous UFO-R4Z RX feedback so an external tool (such as JAVIS HC Tool) can learn a new IR remote, then resume feedback cleanly.
+  fields:
+    entity_id:
+      name: Climate entity
+      description: Target SmartIR climate entity ID (provide entity_id or controller_data).
+      required: false
+      example: climate.dieu_hoa_phong_khach
+      selector:
+        entity:
+          domain: climate
+    controller_data:
+      name: MQTT base topic
+      description: UFO-R4Z MQTT base topic without /set (provide controller_data or entity_id).
+      required: false
+      example: zigbee2mqtt/0xb0e8e8fffe3b0dc6
+      selector:
+        text:
+    paused:
+      name: Paused
+      description: Set true to pause continuous RX feedback for external learning, false to resume normal feedback.
+      required: true
+      example: true
+      selector:
+        boolean:
+    timeout:
+      name: Safety timeout (seconds)
+      description: Automatic safety resume timeout (5–1800 seconds) when paused is true.
+      required: false
+      default: 300
+      example: 300
+      selector:
+        number:
+          min: 5
+          max: 1800
+          unit_of_measurement: s

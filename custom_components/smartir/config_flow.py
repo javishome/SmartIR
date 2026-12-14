@@ -4,7 +4,7 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
-from . import DOMAIN, CONF_CHECK_UPDATES, CONF_UPDATE_BRANCH
+from . import DOMAIN, CONF_CHECK_UPDATES, CONF_UPDATE_BRANCH, DEFAULT_BRANCH, UPDATE_BRANCHES
 from .ir_profile import (bundled_catalog, load_profile, match_bundled_manufacturer,
                          profile_test_reference, verify_labeled_holdout,
                          write_verified_overlay)
@@ -12,9 +12,12 @@ from .zs06 import ZS06Controller, validate_topic
 
 
 def updater_schema(current):
+    branch = current.get(CONF_UPDATE_BRANCH, DEFAULT_BRANCH)
+    if branch not in UPDATE_BRANCHES:
+        branch = DEFAULT_BRANCH
     return vol.Schema({
         vol.Optional(CONF_CHECK_UPDATES, default=current.get(CONF_CHECK_UPDATES, False)): bool,
-        vol.Optional(CONF_UPDATE_BRANCH, default=current.get(CONF_UPDATE_BRANCH, "master")): vol.In(["master", "rc"]),
+        vol.Optional(CONF_UPDATE_BRANCH, default=branch): vol.In(UPDATE_BRANCHES),
     })
 
 
@@ -275,17 +278,24 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
+    def _current_entry(self):
+        entry = getattr(self, "config_entry", None)
+        if entry is not None:
+            return entry
+        return self.hass.config_entries.async_get_entry(self.handler)
+
     async def async_step_init(self, user_input=None):
-        current = {**self.config_entry.data, **self.config_entry.options}
-        climate = self.config_entry.data.get("kind") == "climate"
+        entry = self._current_entry()
+        current = {**entry.data, **entry.options}
+        climate = entry.data.get("kind") == "climate"
         errors = {}
         if user_input is not None:
             try:
                 if climate:
                     # Topic is the identity. Change it by removing/adding the climate entry.
-                    if user_input["controller_data"] != self.config_entry.data["controller_data"]:
+                    if user_input["controller_data"] != entry.data["controller_data"]:
                         raise ValueError("controller identity cannot change")
-                    await validate_climate(self.hass, user_input, self.config_entry.entry_id)
+                    await validate_climate(self.hass, user_input, entry.entry_id)
             except (ValueError, OSError):
                 errors["base"] = "invalid_profile_or_controller"
             else:

@@ -1,0 +1,87 @@
+name: Validate
+
+on:
+  push:
+    branches: ["master", "dev"]
+  pull_request:
+    branches: ["master", "dev"]
+  workflow_dispatch:
+
+jobs:
+  offline-checks:
+    name: Offline checks & bundle dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile integration Python modules
+        run: python3 -m compileall -q custom_components/smartir
+
+      - name: Verify built-in codebook archive
+        run: python3 tools/build_codes_bundle.py verify --bundle custom_components/smartir/codes_builtin.zip
+
+      - name: Run SmartIR offline bundle tests
+        run: python3 tools/test_smartir_bundle.py
+
+      - name: Run deploy tool offline tests
+        run: python3 tools/test_deploy_smartir.py
+
+      - name: Check repo size, forbidden files, and dry-run smartir.zip
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, zipfile
+
+          root = pathlib.Path(".")
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden = [
+              p for p in tracked
+              if "__pycache__" in pathlib.PurePosixPath(p).parts
+              or p.endswith((".pyc", ".pyo", ".DS_Store"))
+              or p.startswith(("codes/", "custom_components/translations/", "custom_components/smartir/codes/"))
+          ]
+          assert not forbidden, f"Forbidden tracked files present: {forbidden}"
+          assert not (root / "codes").exists(), "Duplicate root codes/ directory must not exist"
+          assert not (root / "custom_components" / "translations").exists(), "Stray custom_components/translations/ must not exist"
+
+          total_bytes = sum(
+              p.stat().st_size for p in root.rglob("*")
+              if p.is_file() and ".git" not in p.parts and not p.parts[0].startswith(".venv")
+          )
+          assert total_bytes < 100_000_000, f"Repo size {total_bytes} exceeds 100 MB limit"
+          print(f"Repo uncompressed size (excluding .git): {total_bytes:,} bytes")
+
+          src = root / "custom_components" / "smartir"
+          out = pathlib.Path("/tmp/smartir.zip")
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for p in sorted(src.rglob("*")):
+                  if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc" and p.name != ".DS_Store":
+                      zf.write(p, p.relative_to(src).as_posix())
+
+          with zipfile.ZipFile(out, "r") as zf:
+              names = set(zf.namelist())
+              for req in ("__init__.py", "manifest.json", "codes_builtin.zip", "translations/en.json", "translations/vi.json"):
+                  assert req in names, f"Missing {req} at root of smartir.zip"
+              print(f"Dry-run smartir.zip OK: {len(names)} files, {out.stat().st_size:,} bytes")
+          out.unlink(missing_ok=True)
+          PY
+
+  hacs:
+    name: HACS validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hacs/action@main
+        with:
+          category: integration
+          ignore: brands
+
+  hassfest:
+    name: Hassfest validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/actions/hassfest@master

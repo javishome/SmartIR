@@ -15,7 +15,7 @@ from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
-from . import COMPONENT_ABS_DIR, Helper
+from . import Helper
 from .ir_profile import CONTROLLER as ZS06_CONTROLLER
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.const import UnitOfTemperature
@@ -141,41 +141,10 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
     """Set up the IR Climate platform."""
     _LOGGER.debug("Setting up the smartir platform")
 
-    device_code = config.get(CONF_DEVICE_CODE)
-    device_files_subdir = os.path.join('codes', 'climate')
-    device_files_absdir = os.path.join(COMPONENT_ABS_DIR, device_files_subdir)
-
-    if not os.path.isdir(device_files_absdir):
-        os.makedirs(device_files_absdir)
-
-    device_json_filename = str(device_code) + '.json'
-    device_json_path = os.path.join(device_files_absdir, device_json_filename)
-
-    if not os.path.exists(device_json_path):
-        _LOGGER.warning("Couldn't find the device Json file. The component will " \
-                        "try to download it from the GitHub repo.")
-
-        try:
-            codes_source = ("https://raw.githubusercontent.com/"
-                            "javishome/SmartIR/master/"
-                            "codes/climate/{}.json")
-
-            await Helper.downloader(codes_source.format(device_code), device_json_path)
-        except Exception:
-            _LOGGER.error("There was an error while downloading the device Json file. " \
-                          "Please check your internet connection or if the device code " \
-                          "exists on GitHub. If the problem still exists please " \
-                          "place the file manually in the proper directory.")
-            return
-        
-    try:
-        async with aiofiles.open(device_json_path, mode='r') as j:
-            _LOGGER.debug(f"loading json file {device_json_path}")
-            content = await j.read()
-            device_data = json.loads(content)
-            _LOGGER.debug(f"{device_json_path} file loaded")
-    except Exception:
-        _LOGGER.error("The device Json file is invalid")
+    device_data = await Helper.load_device_json(
+        hass, "climate", config.get(CONF_DEVICE_CODE)
+    )
+    if device_data is None:
         return
 
     async_add_entities([SmartIRClimate(
@@ -290,10 +259,13 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                     guard=self._guard, stop_wait=self._stop_wait,
                     probe_apply=self._record_1692_probe,
                     rearm_delay=self._rearm_delay,
-                    converter_auto_rearm=self._converter_auto_rearm)
+                    converter_auto_rearm=self._converter_auto_rearm,
+                    state_changed=self.async_write_ha_state)
             except BaseException:
                 await self._controller.async_close()
                 raise
+            if self.entity_id:
+                self.hass.data.setdefault("smartir_zs06_entities", {})[self.entity_id] = self._controller
         # If controller is EAYIOT, then
         if self._supported_controller == EASYIOT_CONTROLLER:
             await set_controller(self)
@@ -396,6 +368,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_will_remove_from_hass(self):
         if self._rx_profile and self._controller is not None:
+            entities = self.hass.data.get("smartir_zs06_entities", {})
+            if self.entity_id and entities.get(self.entity_id) is self._controller:
+                del entities[self.entity_id]
             await self._controller.async_close()
         await super().async_will_remove_from_hass()
 
@@ -599,7 +574,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         return {
             **({'temperature': self._target_temperature, 'fan_mode': self._current_fan_mode}
                if self._rx_profile and not self._rx_profile['tx_enabled'] else {}),
-            **({'state_source': self._state_source, 'last_remote_rx': self._last_rx}
+            **({'state_source': self._state_source, 'last_remote_rx': self._last_rx,
+                'feedback_paused': bool(self._controller and getattr(self._controller, 'feedback_paused', False)),
+                'feedback_pause_until': getattr(self._controller, 'pause_until', None)}
                if self._rx_profile else {}),
             **({'smartir_1692_probe': self._last_1692_probe,
                 'smartir_1692_invalid_codes': len(self._rx_profile['probe_invalid'])}
