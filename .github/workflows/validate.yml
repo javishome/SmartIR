@@ -41,10 +41,12 @@ jobs:
               p for p in tracked
               if "__pycache__" in pathlib.PurePosixPath(p).parts
               or p.endswith((".pyc", ".pyo", ".DS_Store"))
-              or p.startswith(("codes/", "custom_components/translations/", "custom_components/smartir/codes/"))
+              or p.startswith(("codes/", "docs/", "custom_components/translations/", "custom_components/smartir/codes/"))
+              or (p.lower().endswith(".md") and p != "README.md")
           ]
           assert not forbidden, f"Forbidden tracked files present: {forbidden}"
           assert not (root / "codes").exists(), "Duplicate root codes/ directory must not exist"
+          assert not (root / "docs").exists(), "docs/ directory must not exist in public repo"
           assert not (root / "custom_components" / "translations").exists(), "Stray custom_components/translations/ must not exist"
 
           total_bytes = sum(

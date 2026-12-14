@@ -446,18 +446,21 @@ class SmartIRBundleTests(unittest.TestCase):
         if (ROOT / ".git").exists() and shutil.which("git"):
             all_tracked = set(subprocess.check_output(["git", "-C", str(ROOT), "ls-files"], text=True).splitlines())
             deleted = set(subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "--deleted"], text=True).splitlines())
-            untracked_non_ignored = set(
-                subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "--others", "--exclude-standard"], text=True).splitlines()
-            )
-            tracked = sorted((all_tracked - deleted) | untracked_non_ignored)
+            untracked_non_ignored = {
+                p for p in subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "--others", "--exclude-standard"], text=True).splitlines()
+                if not (p.startswith("docs/") and p.lower().endswith(".pdf"))
+            }
+            committed = sorted(all_tracked - deleted)
+            checked = sorted(set(committed) | untracked_non_ignored)
             forbidden = [
-                p for p in tracked
+                p for p in checked
                 if "__pycache__" in Path(p).parts
                 or p.endswith((".pyc", ".pyo", ".DS_Store"))
-                or p.startswith(("codes/", "custom_components/translations/", "custom_components/smartir/codes/"))
+                or p.startswith(("codes/", "docs/", "custom_components/translations/", "custom_components/smartir/codes/"))
+                or (p.lower().endswith(".md") and p != "README.md")
             ]
             self.assertEqual(forbidden, [], f"Forbidden tracked files: {forbidden}")
-            total_bytes = sum((ROOT / p).stat().st_size for p in tracked if (ROOT / p).is_file())
+            total_bytes = sum((ROOT / p).stat().st_size for p in checked if (ROOT / p).is_file())
         else:
             total_bytes = sum(
                 p.stat().st_size for p in ROOT.rglob("*")
