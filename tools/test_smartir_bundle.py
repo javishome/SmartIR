@@ -304,7 +304,10 @@ def _install_stubs(*, options_flow_has_config_entry: bool = True, ha_version: st
 
     _install_module("homeassistant.components")
     c_feats = IntFlag("ClimateEntityFeature", {"TURN_OFF": 1, "TURN_ON": 2, "TARGET_TEMPERATURE": 4, "FAN_MODE": 8, "SWING_MODE": 16})
-    hvac_modes = StrEnum("HVACMode", {"OFF": "off", "COOL": "cool", "HEAT": "heat", "AUTO": "auto", "DRY": "dry", "FAN_ONLY": "fan_only"})
+    hvac_modes = StrEnum(
+        "HVACMode",
+        {"OFF": "off", "COOL": "cool", "HEAT": "heat", "AUTO": "auto", "HEAT_COOL": "heat_cool", "DRY": "dry", "FAN_ONLY": "fan_only"},
+    )
     _install_module("homeassistant.components.climate", ClimateEntity=type("ClimateEntity", (Entity,), {}), PLATFORM_SCHEMA=_Schema({}))
     _install_module(
         "homeassistant.components.climate.const",
@@ -496,6 +499,16 @@ class SmartIRBundleTests(unittest.TestCase):
         vi = json.loads((ROOT / "custom_components" / "smartir" / "translations" / "vi.json").read_text(encoding="utf-8"))
         self.assertEqual(_key_shape(strings), _key_shape(en))
         self.assertEqual(_key_shape(strings), _key_shape(vi))
+        for doc in (strings, en, vi):
+            self.assertEqual(
+                set(doc["config"]["step"]["climate_review"]["data"]),
+                {"name", "controller_data", "feedback_mode", "action"},
+            )
+            self.assertEqual(
+                set(doc["selector"]["feedback_mode"]["options"]),
+                {"protocol", "verified", "observe", "off", "candidate"},
+            )
+            self.assertNotIn("feedback", doc["options"]["step"]["init"]["data"])
 
         services_text = (ROOT / "custom_components" / "smartir" / "services.yaml").read_text(encoding="utf-8")
         for needle in ("check_updates:", "update_component:", "set_feedback_pause:", "controller_data:", "paused:", "timeout:"):
@@ -762,6 +775,167 @@ class SmartIRBundleTests(unittest.TestCase):
 
             # Verify climate_mod imported cleanly with helper
             self.assertTrue(callable(climate_mod.async_setup_platform))
+
+        asyncio.run(scenario())
+
+    def test_protocol_decoder_2step_flow_simplified_ui_and_half_degree(self):
+        _install_stubs()
+        HAError = sys.modules["homeassistant.exceptions"].HomeAssistantError
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        ir_decoder = importlib.import_module("custom_components.smartir.ir_decoder")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+        loader = importlib.import_module("custom_components.smartir.codes_loader")
+
+        # 1. Protocol inference across codes_builtin.zip & manufacturer whitespace strip
+        for code, expected in (
+            (1026, {"Panasonic-Kaseikyo-27B"}),
+            (1022, {"Panasonic-Kaseikyo-27B"}),
+            (1688, {"MitsubishiHeavy-88"}),
+            (1692, {"MitsubishiHeavy-88"}),
+            (1100, {"Daikin-19B"}),
+            (1064, {"LG-28"}),
+            (1180, {"Gree-64"}),
+            (1380, {"Midea-48"}),
+            (1260, {"Toshiba-72"}),
+        ):
+            prof = ir_profile.compile_legacy_profile(str(ROOT), code)
+            self.assertEqual(prof["protocols"], frozenset(expected), code)
+        self.assertTrue(all(item["manufacturer"] == item["manufacturer"].strip() for item in loader.list_climate_catalog()))
+
+        # 2. Simplified review_schema & OptionsFlow schema contracts
+        rev_schema = cf.review_schema({})
+        self.assertEqual(
+            {getattr(k, "schema", k) for k in rev_schema.schema},
+            {"name", "controller_data", "feedback_mode", "action"},
+        )
+        self.assertEqual(rev_schema({})["feedback_mode"], "protocol")
+        with self.assertRaises(ValueError):
+            rev_schema({"feedback_mode": "candidate"})
+
+        opt_schema = cf.climate_schema({})
+        opt_keys = {getattr(k, "schema", k) for k in opt_schema.schema}
+        self.assertNotIn("feedback", opt_keys)
+        self.assertTrue({"tx_guard", "stop_wait", "rearm_delay", "converter_auto_rearm"} <= opt_keys)
+        self.assertIsNotNone(cf.climate_schema({"feedback_mode": "candidate"})({"feedback_mode": "candidate"}))
+
+        # 3. Guided 2-step flow -> climate_review test_on -> off -> save clears feedback
+        prof_1688 = ir_profile.compile_legacy_profile(str(ROOT), 1688)
+        m28 = next(r["timings_us"] for r in prof_1688["candidate_references"] if r["number"] == "cool/auto/28")
+        m29 = next(r["timings_us"] for r in prof_1688["candidate_references"] if r["number"] == "cool/auto/29")
+        signed = lambda seq: [v if i % 2 == 0 else -v for i, v in enumerate(seq)]
+
+        async def scenario():
+            hass = _FakeHass(ROOT)
+            flow = cf.SmartIRConfigFlow()
+            flow.hass = hass
+            await flow.async_step_climate({"manufacturer": "Mitsubishi Electric"})
+            with patch.object(cf, "capture_profile", return_value={"modulation": 38000, "timings": signed(m28), "timestamp": int(time.time() * 1000)}):
+                step2 = await flow.async_step_climate_capture({"controller_data": "zigbee2mqtt/0xflow"})
+            self.assertEqual(step2["step_id"], "climate_capture_second")
+            self.assertEqual(flow._manufacturer, "Mitsubishi Heavy")
+            with patch.object(cf, "capture_profile", return_value={"modulation": 38000, "timings": signed(m29), "timestamp": int(time.time() * 1000)}):
+                code_step = await flow.async_step_climate_capture_second({"action": "capture_temp_up"})
+            self.assertEqual(code_step["step_id"], "climate_code")
+            await flow.async_step_climate_code({"device_code": 1688})
+            tested = await flow.async_step_climate_review(
+                {"name": "MHI", "controller_data": "zigbee2mqtt/0xflow", "feedback_mode": "protocol", "action": "test_on"}
+            )
+            self.assertEqual(tested["step_id"], "climate_review")
+            saved = await flow.async_step_climate_review(
+                {"name": "MHI", "controller_data": "zigbee2mqtt/0xflow", "feedback_mode": "off", "action": "save"}
+            )
+            self.assertEqual(saved["type"], "create_entry")
+            self.assertEqual(saved["data"]["feedback_mode"], "off")
+            self.assertFalse(saved["data"]["feedback"])
+
+            # 4. Panasonic 1026 0.5C display, directional TX snap, 1022 exact 0.5C, 1688 1.0C
+            prof_1026 = ir_profile.compile_legacy_profile(str(ROOT), 1026)
+            prof_1022 = ir_profile.compile_legacy_profile(str(ROOT), 1022)
+            p_245 = next(r["timings_us"] for r in prof_1022["candidate_references"] if r["number"] == "cool/low/24.5")
+            dec_1026 = ir_decoder.decode_profile_protocol(p_245, prof_1026)
+            self.assertEqual(dec_1026["state"]["temperature"], 24.5)
+
+            ent_1026 = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "Pana1026",
+                    "device_code": 1026,
+                    "controller_data": "zigbee2mqtt/0xp1026",
+                    "delay": 0,
+                    "mqtt": False,
+                    "unique_id": "p1026",
+                    "rx_profile": prof_1026,
+                    "feedback_mode": "protocol",
+                    "tx_guard": 0.0,
+                    "stop_wait": 0.0,
+                    "rearm_delay": 0.0,
+                },
+                prof_1026["data"],
+            )
+            await ent_1026.async_added_to_hass()
+            self.assertEqual(ent_1026.target_temperature_step, 0.5)
+            ts = int(time.time() * 1000) + 100
+            for cb in tuple(mqtt_mod.subs.get("zigbee2mqtt/0xp1026", ())):
+                cb(NS(topic="zigbee2mqtt/0xp1026", retain=False, payload=json.dumps({
+                    "learned_ir_timings": {"modulation": 38000, "timestamp": ts, "timings": signed(p_245)}
+                })))
+            self.assertEqual(ent_1026.target_temperature, 24.5)
+            await ent_1026.async_set_fan_mode("high")
+            self.assertEqual(ent_1026.target_temperature, 24.0)
+            await ent_1026.async_set_temperature(temperature=25.0, hvac_mode="cool")
+            await ent_1026.async_set_temperature(temperature=25.5)
+            self.assertEqual(ent_1026.target_temperature, 26.0)
+            await ent_1026.async_set_temperature(temperature=25.5)
+            self.assertEqual(ent_1026.target_temperature, 25.0)
+            await ent_1026.async_will_remove_from_hass()
+
+            ent_1022 = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "Pana1022",
+                    "device_code": 1022,
+                    "controller_data": "zigbee2mqtt/0xp1022",
+                    "delay": 0,
+                    "mqtt": False,
+                    "unique_id": "p1022",
+                    "rx_profile": prof_1022,
+                    "feedback_mode": "protocol",
+                    "tx_guard": 0.0,
+                    "stop_wait": 0.0,
+                    "rearm_delay": 0.0,
+                },
+                prof_1022["data"],
+            )
+            await ent_1022.async_added_to_hass()
+            self.assertEqual(ent_1022.target_temperature_step, 0.5)
+            await ent_1022.async_set_temperature(temperature=24.5, hvac_mode="cool")
+            self.assertEqual(ent_1022.target_temperature, 24.5)
+            await ent_1022.async_will_remove_from_hass()
+
+            ent_1688 = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "MHI1688",
+                    "device_code": 1688,
+                    "controller_data": "zigbee2mqtt/0xm1688",
+                    "delay": 0,
+                    "mqtt": False,
+                    "unique_id": "m1688",
+                    "rx_profile": prof_1688,
+                    "feedback_mode": "protocol",
+                    "tx_guard": 0.0,
+                    "stop_wait": 0.0,
+                    "rearm_delay": 0.0,
+                },
+                prof_1688["data"],
+            )
+            await ent_1688.async_added_to_hass()
+            self.assertEqual(ent_1688.target_temperature_step, 1.0)
+            with self.assertRaises(HAError):
+                await ent_1688.async_set_temperature(temperature=24.5, hvac_mode="cool")
+            await ent_1688.async_will_remove_from_hass()
 
         asyncio.run(scenario())
 

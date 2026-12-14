@@ -23,32 +23,34 @@
         }
       },
       "climate_capture": {
-        "title": "Nhận diện remote {manufacturer}",
-        "description": "Bấm Gửi, rồi bấm một phím bất kỳ trên remote thật trong 30 giây. Bước này chỉ thu hẹp danh sách mã, không đổi trạng thái climate.",
+        "title": "Nhận diện remote {manufacturer} (Bước 1/2)",
+        "description": "1) Đặt remote {manufacturer} ở chế độ Cool 24–25°C (quạt Auto hoặc Low). Nếu remote đang tắt, chuẩn bị bấm nút BẬT (ON); nếu đang bật Cool sẵn, chuẩn bị bấm Giảm nhiệt độ (Temp -). Tránh bấm OFF, Swing, Timer hoặc Eco.\n2) Giữ remote cách UFO-R4Z khoảng 0,5–1,5 m.\n3) Bấm Gửi, rồi bấm nút đó đúng 1 lần về phía UFO-R4Z trong vòng 30 giây.",
         "data": {
           "controller_data": "MQTT base topic (không có /set)",
           "remote_model": "Model remote hoặc điều hòa (không bắt buộc)"
         }
       },
+      "climate_capture_second": {
+        "title": "Xác nhận nhịp tăng nhiệt độ {manufacturer} (Bước 2/2)",
+        "description": "Đã thu bước 1 ({pulses} xung; trạng thái: {first_status}; gợi ý ban đầu: {first_match_count} mã).\nGiữ lựa chọn \"Capture 2nd press: Temp +\", bấm Gửi rồi bấm nút Tăng nhiệt độ (Temp +) đúng 1 lần về phía UFO-R4Z trong 30 giây để xác nhận bit đổi nhiệt độ (hoặc chọn bỏ qua để chọn mã ngay).",
+        "data": {
+          "action": "Thao tác tiếp theo"
+        }
+      },
       "climate_code": {
         "title": "Chọn mã thư viện",
-        "description": "{manufacturer}: kết quả matching là {matching}; chọn model/mã cần thử.",
+        "description": "{manufacturer}: đã thu {captures} lệnh ({pulses} xung), trạng thái {matching}, {matched_count} mã khớp nhất. Các mã có dấu ★ được xếp hạng ưu tiên (% khớp; Δ+ = khớp nhịp Temp +); toàn bộ mã khác của hãng vẫn hiển thị bên dưới.",
         "data": {
           "device_code": "Model / mã thư viện"
         }
       },
       "climate_review": {
         "title": "Xem lại và thử",
-        "description": "Thử sẽ phát đúng một lệnh IR thật. Sau đó capture cùng trạng thái từ remote thật hai lần trước khi lưu overlay verified. {tested}",
+        "description": "Phản hồi remote được bật tự động mặc định; các tham số thời gian nâng cao nằm trong Configure sau khi lưu. Tùy chọn: thử phát 1 lệnh IR thật, hoặc capture 2 lần để lưu overlay xác thực. {tested}",
         "data": {
           "name": "Tên",
           "controller_data": "MQTT base topic (không có /set)",
-          "feedback": "Bật phản hồi remote",
-          "feedback_mode": "Chế độ phản hồi",
-          "tx_guard": "Guard sau TX (giây)",
-          "stop_wait": "Chờ STOP (giây)",
-          "rearm_delay": "Độ trễ bật lại mắt thu sau RX (giây)",
-          "converter_auto_rearm": "Tự bật lại mắt thu trên Z2M (opt-in Z2M 2.14.3)",
+          "feedback_mode": "Chế độ phản hồi remote",
           "action": "Thao tác: thử, capture reference/holdout, hoặc lưu"
         }
       }
@@ -74,8 +76,7 @@
           "name": "Tên",
           "device_code": "Số profile ngoài integration",
           "controller_data": "MQTT base topic (không có /set)",
-          "feedback": "Bật phản hồi remote thử nghiệm",
-          "feedback_mode": "Chế độ phản hồi",
+          "feedback_mode": "Chế độ phản hồi remote",
           "tx_guard": "Guard sau TX thử nghiệm (giây)",
           "stop_wait": "Chờ STOP thử nghiệm (giây)",
           "rearm_delay": "Độ trễ bật lại mắt thu sau RX (giây)",
@@ -87,6 +88,17 @@
     },
     "error": {
       "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change."
+    }
+  },
+  "selector": {
+    "feedback_mode": {
+      "options": {
+        "protocol": "Tự động đồng bộ remote (Khuyên dùng)",
+        "verified": "Chỉ đồng bộ lệnh đã học xác thực",
+        "observe": "Chỉ theo dõi chẩn đoán (không đổi thẻ)",
+        "off": "Tắt phản hồi remote",
+        "candidate": "Chẩn đoán cũ (candidate)"
+      }
     }
   }
 }

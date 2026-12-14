@@ -32,6 +32,8 @@ def _broadlink_catalog_item(device_code: int, source: dict) -> dict | None:
     if (source.get("supportedController"), source.get("commandsEncoding")) != ("Broadlink", "Base64"):
         return None
     manufacturer = source.get("manufacturer")
+    if isinstance(manufacturer, str):
+        manufacturer = manufacturer.strip()
     if not isinstance(manufacturer, str) or not manufacturer:
         return None
     return {
@@ -90,6 +92,8 @@ def list_climate_catalog(
                             continue
                         code = item.get("device_code")
                         manufacturer = item.get("manufacturer")
+                        if isinstance(manufacturer, str):
+                            manufacturer = manufacturer.strip()
                         if isinstance(code, int) and isinstance(manufacturer, str) and manufacturer:
                             by_code[code] = {
                                 "device_code": code,

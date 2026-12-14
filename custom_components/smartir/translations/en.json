@@ -23,32 +23,34 @@
         }
       },
       "climate_capture": {
-        "title": "Identify {manufacturer} remote",
-        "description": "Click Submit, then press any key on the physical remote once within 30 seconds. This only narrows the code list; it does not change climate state.",
+        "title": "Identify {manufacturer} remote (Step 1/2)",
+        "description": "1) Set your {manufacturer} remote to Cool 24–25°C (Auto/Low fan). If it is currently OFF, get ready to press ON; if it is already ON at Cool, get ready to press Temp -. Avoid OFF, Swing, Timer, or Eco.\n2) Hold the remote 0.5–1.5 m from the UFO-R4Z.\n3) Click Submit, then press that button once within 30 seconds.",
         "data": {
           "controller_data": "MQTT base topic (without /set)",
           "remote_model": "Remote or air-conditioner model (optional)"
         }
       },
+      "climate_capture_second": {
+        "title": "Confirm {manufacturer} temperature step (Step 2/2)",
+        "description": "Captured step 1 ({pulses} pulses; status: {first_status}; initial matches: {first_match_count}).\nKeep \"Capture 2nd press: Temp +\" selected, click Submit, then press Temp + once toward the UFO-R4Z within 30 seconds to verify temperature-step bits (or skip to select a code now).",
+        "data": {
+          "action": "Next step"
+        }
+      },
       "climate_code": {
         "title": "Choose library code",
-        "description": "{manufacturer}: matching result is {matching}; select the model/code to try.",
+        "description": "{manufacturer}: captured {captures} frame(s) ({pulses} pulses), status {matching}, {matched_count} top match(es). Codes marked ★ are ranked best (% match; Δ+ = Temp + confirmed); all other codes for this brand are listed below.",
         "data": {
           "device_code": "Model / library code"
         }
       },
       "climate_review": {
         "title": "Review and test",
-        "description": "Test sends one real IR command. Then capture that same physical remote state twice before saving a verified overlay. {tested}",
+        "description": "Feedback auto-syncs from your physical remote by default; advanced timing knobs live under Configure after saving. Optional: test sends one real IR command, or capture twice to save a verified overlay. {tested}",
         "data": {
           "name": "Name",
           "controller_data": "MQTT base topic (without /set)",
-          "feedback": "Enable remote feedback",
-          "feedback_mode": "Feedback mode",
-          "tx_guard": "Post-TX guard (seconds)",
-          "stop_wait": "STOP delay (seconds)",
-          "rearm_delay": "Re-arm delay after RX (seconds)",
-          "converter_auto_rearm": "Converter auto re-arm (Z2M 2.14.3 opt-in)",
+          "feedback_mode": "Remote feedback mode",
           "action": "Action: test, capture reference/holdout, or save"
         }
       }
@@ -74,8 +76,7 @@
           "name": "Name",
           "device_code": "External profile number",
           "controller_data": "MQTT base topic (without /set)",
-          "feedback": "Enable experimental remote feedback",
-          "feedback_mode": "Feedback mode",
+          "feedback_mode": "Remote feedback mode",
           "tx_guard": "Experimental post-TX guard (seconds)",
           "stop_wait": "Experimental STOP delay (seconds)",
           "rearm_delay": "Re-arm delay after RX (seconds)",
@@ -87,6 +88,17 @@
     },
     "error": {
       "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change."
+    }
+  },
+  "selector": {
+    "feedback_mode": {
+      "options": {
+        "protocol": "Auto sync from remote (Recommended)",
+        "verified": "Verified learned states only",
+        "observe": "Observe / diagnostic only (no state change)",
+        "off": "Off (HA control only)",
+        "candidate": "Candidate (legacy diagnostic)"
+      }
     }
   }
 }

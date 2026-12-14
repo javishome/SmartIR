@@ -16,6 +16,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
 from . import Helper
+from .ir_decoder import HALF_DEGREE_PROTOCOLS
 from .ir_profile import CONTROLLER as ZS06_CONTROLLER
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.const import UnitOfTemperature
@@ -255,7 +256,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             try:
                 await self._controller.async_start(
                     self._rx_profile, self._apply_remote_state, feedback=self._feedback,
-                    apply_matches=self._feedback_mode == "verified",
+                    apply_matches=self._feedback_mode in ("verified", "protocol"),
+                    apply_protocol=self._feedback_mode == "protocol",
                     guard=self._guard, stop_wait=self._stop_wait,
                     probe_apply=self._record_1692_probe,
                     rearm_delay=self._rearm_delay,
@@ -375,7 +377,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         await super().async_will_remove_from_hass()
 
     @callback
-    def _apply_remote_state(self, state, received_at):
+    def _apply_remote_state(self, state, received_at, source="verified", meta=None):
         """Apply inferred state directly. Never route RX through a TX setter."""
         if state["power"] == "off":
             self._hvac_mode = HVACMode.OFF
@@ -390,9 +392,15 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 self._target_temperature = state["temperature"]
         self._state_source = "remote_rx"
         self._last_rx = received_at
-        self._last_feedback = {"status": "matched", "source": "verified",
-                               "device_code": self._device_code, "state": state,
-                               "nearest": [], "received_at": received_at}
+        feedback = {"status": "matched", "source": source,
+                    "device_code": self._device_code, "state": state,
+                    "nearest": [], "received_at": received_at}
+        if meta:
+            if meta.get("protocol"):
+                feedback["protocol"] = meta["protocol"]
+            if meta.get("raw_temperature") is not None:
+                feedback["raw_temperature"] = meta["raw_temperature"]
+        self._last_feedback = feedback
         self.async_write_ha_state()
 
     @callback
@@ -407,10 +415,12 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                  "failed_pulses": candidate["failed_pulses"]} for candidate in nearest],
             "received_at": received_at,
         }
-        self._last_feedback = {"status": result["status"], "source": "candidate",
+        self._last_feedback = {"status": result["status"], "source": result.get("source", "candidate"),
                                "device_code": self._device_code,
                                "state": result["state"], "nearest": self._last_1692_probe["nearest_unverified"],
                                "received_at": received_at}
+        if result.get("protocol"):
+            self._last_feedback["protocol"] = result["protocol"]
         self.async_write_ha_state()
 
     def _require_tx(self):
@@ -428,13 +438,42 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             return [fan for fan in self._commands.get(mode, {}) if fan in usable]
         return list(self._commands.get(mode, {}))
 
-    def _command_for_state(self, mode, temperature, fan, swing=None):
+    def _resolve_tx_temperature(self, branch, temperature):
+        key = format(temperature, "g")
+        if key in branch:
+            return temperature, key
+        if not self._legacy_profile or self.target_temperature_step != PRECISION_HALVES:
+            raise KeyError(key)
+        available = []
+        for candidate_key in branch:
+            try:
+                available.append((float(candidate_key), candidate_key))
+            except (TypeError, ValueError):
+                continue
+        if not available:
+            raise KeyError(key)
+        available.sort(key=lambda item: item[0])
+        if not available[0][0] <= temperature <= available[-1][0]:
+            raise KeyError(key)
+        if isinstance(self._target_temperature, (int, float)) and temperature > self._target_temperature:
+            picked = next((item for item in available if item[0] >= temperature), available[-1])
+        elif isinstance(self._target_temperature, (int, float)) and temperature < self._target_temperature:
+            picked = next((item for item in reversed(available) if item[0] <= temperature), available[0])
+        else:
+            picked = min(available, key=lambda item: (abs(item[0] - temperature), item[0]))
+        return picked
+
+    def _resolve_state_command(self, mode, temperature, fan, swing=None):
         if mode == HVACMode.OFF:
-            return self._commands["off"]
+            return temperature, self._commands["off"]
         branch = self._commands[mode][fan]
         if self._legacy_profile and self._swing_modes_for(mode, fan):
             branch = branch[swing]
-        return branch[format(temperature, "g")]
+        resolved_temp, key = self._resolve_tx_temperature(branch, temperature)
+        return resolved_temp, branch[key]
+
+    def _command_for_state(self, mode, temperature, fan, swing=None):
+        return self._resolve_state_command(mode, temperature, fan, swing)[1]
 
     def _valid_swing(self, mode, fan, swing=None):
         swings = self._swing_modes_for(mode, fan)
@@ -444,19 +483,19 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._require_tx()
         try:
             swing = self._valid_swing(mode, fan, swing)
-            command = self._command_for_state(mode, temperature, fan, swing)
+            tx_temp, command = self._resolve_state_command(mode, temperature, fan, swing)
         except (KeyError, TypeError, ValueError) as err:
             raise HomeAssistantError("No TX template for the requested state") from err
         state = ({"power": "off", "mode": None, "fan": None, "temperature": None}
                  if mode == HVACMode.OFF else
                  {"power": "on", "mode": mode, "fan": fan, "swing": swing,
-                  "temperature": temperature})
+                  "temperature": tx_temp})
         last_rx = self._last_rx
         await self._controller.send({"tx": command} if self._legacy_profile else command, state=state)
         if self._last_rx != last_rx:
             return  # A different remote state captured during guard takes precedence.
         # Optimistic after publish + experimental guard; never an AC acknowledgment.
-        self._hvac_mode, self._target_temperature, self._current_fan_mode = mode, temperature, fan
+        self._hvac_mode, self._target_temperature, self._current_fan_mode = mode, tx_temp, fan
         self._current_swing_mode = swing
         if mode != HVACMode.OFF:
             self._last_on_operation = mode
@@ -508,6 +547,13 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def target_temperature_step(self):
         """Return the supported step of target temperature."""
+        if self._precision == PRECISION_HALVES:
+            return PRECISION_HALVES
+        if (self._legacy_profile and self._feedback_mode == "protocol"
+                and (self._rx_profile.get("protocols", frozenset()) & HALF_DEGREE_PROTOCOLS)):
+            return PRECISION_HALVES
+        if isinstance(self._target_temperature, (int, float)) and self._target_temperature % 1 != 0:
+            return PRECISION_HALVES
         return self._precision
 
     @property
@@ -575,6 +621,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             **({'temperature': self._target_temperature, 'fan_mode': self._current_fan_mode}
                if self._rx_profile and not self._rx_profile['tx_enabled'] else {}),
             **({'state_source': self._state_source, 'last_remote_rx': self._last_rx,
+                'smartir_feedback_mode': self._feedback_mode,
+                'smartir_feedback_protocols': sorted(self._rx_profile.get('protocols', ())),
                 'feedback_paused': bool(self._controller and getattr(self._controller, 'feedback_paused', False)),
                 'feedback_pause_until': getattr(self._controller, 'pause_until', None)}
                if self._rx_profile else {}),
@@ -609,9 +657,11 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 branch = self._commands.get(last_mode, {}).get(fan, {})
                 if self._legacy_profile and self._swing_modes_for(last_mode, fan):
                     branch = branch.get(self._valid_swing(last_mode, fan, self._current_swing_mode), {})
-                if format(temperature, "g") not in branch:
-                    raise HomeAssistantError("Unsupported setpoint")
-                self._target_temperature = temperature
+                try:
+                    resolved_temp, _ = self._resolve_tx_temperature(branch, temperature)
+                except KeyError as err:
+                    raise HomeAssistantError("Unsupported setpoint") from err
+                self._target_temperature = resolved_temp
                 self.async_write_ha_state()
                 return
             fans = self._fans_for(mode)

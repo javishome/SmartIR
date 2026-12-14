@@ -1,4 +1,5 @@
 """Keep the updater entry; add one UI-configured climate per IR controller."""
+from functools import partial
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
@@ -6,9 +7,39 @@ from homeassistant.exceptions import HomeAssistantError
 
 from . import DOMAIN, CONF_CHECK_UPDATES, CONF_UPDATE_BRANCH, DEFAULT_BRANCH, UPDATE_BRANCHES
 from .ir_profile import (bundled_catalog, load_profile, match_bundled_manufacturer,
-                         profile_test_reference, verify_labeled_holdout,
+                         profile_test_reference, signed_timings, verify_labeled_holdout,
                          write_verified_overlay)
 from .zs06 import ZS06Controller, validate_topic
+
+try:
+    from homeassistant.helpers import selector as ha_selector
+except ImportError:
+    ha_selector = None
+
+FEEDBACK_MODE_LABELS = {
+    "protocol": "Auto sync from remote (Recommended)",
+    "verified": "Verified learned states only",
+    "observe": "Observe / diagnostic only (no state change)",
+    "off": "Off (HA control only)",
+}
+
+
+def _feedback_mode_selector(include_candidate=False):
+    options = list(FEEDBACK_MODE_LABELS)
+    if include_candidate:
+        options.append("candidate")
+    if getattr(ha_selector, "SelectSelector", None) is not None:
+        return ha_selector.SelectSelector(
+            ha_selector.SelectSelectorConfig(
+                options=options,
+                mode=ha_selector.SelectSelectorMode.DROPDOWN,
+                translation_key="feedback_mode",
+            )
+        )
+    labels = dict(FEEDBACK_MODE_LABELS)
+    if include_candidate:
+        labels["candidate"] = "Candidate (legacy diagnostic)"
+    return vol.In(labels)
 
 
 def updater_schema(current):
@@ -27,8 +58,9 @@ def climate_schema(current):
         vol.Required("name", default=current.get("name", "SmartIR UFO-R4Z")): str,
         vol.Required("device_code", default=current.get("device_code", 90001)): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Required("controller_data", default=current.get("controller_data", "zigbee2mqtt/0xb0e8e8fffe3b0dc6")): str,
-        vol.Optional("feedback", default=current.get("feedback", False)): bool,
-        vol.Optional("feedback_mode", default=feedback_mode): vol.In(["off", "observe", "candidate", "verified"]),
+        vol.Optional("feedback_mode", default=feedback_mode): _feedback_mode_selector(
+            include_candidate=(feedback_mode == "candidate")
+        ),
         vol.Optional("tx_guard", default=current.get("tx_guard", 2.0)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
         vol.Optional("stop_wait", default=current.get("stop_wait", 0.5)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
         vol.Optional("rearm_delay", default=current.get("rearm_delay", 0.0)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
@@ -47,25 +79,50 @@ def capture_schema(current):
     })
 
 
+def capture_second_schema():
+    return vol.Schema({
+        vol.Required("action", default="capture_temp_up"): vol.In({
+            "capture_temp_up": "Capture 2nd press: Temp + (Recommended)",
+            "continue": "Skip 2nd press and choose code now",
+            "retry": "Retry 1st capture",
+        }),
+    })
+
+
 def code_schema(catalog, manufacturer, shortlisted=()):
-    shortlisted = set(shortlisted)
-    choices = {item["device_code"]: f'{item["device_code"]} — {", ".join(item["models"]) or item["manufacturer"]}'
-               for item in catalog if item["manufacturer"] == manufacturer
-               and (not shortlisted or item["device_code"] in shortlisted)}
-    return vol.Schema({vol.Required("device_code"): vol.In(choices)})
+    mfr_lower = manufacturer.strip().lower()
+    brand_items = [item for item in catalog if item["manufacturer"].strip().lower() == mfr_lower]
+    by_code = {item["device_code"]: item for item in brand_items}
+    choices = {}
+    for entry in shortlisted:
+        code = entry["device_code"] if isinstance(entry, dict) else entry
+        item = by_code.get(code)
+        if item is None or code in choices:
+            continue
+        models = ", ".join(item["models"]) or item["manufacturer"]
+        if isinstance(entry, dict) and "similarity" in entry:
+            pct = round(entry["similarity"] * 100)
+            delta = ", Δ+" if entry.get("delta_match", 0) >= 0.5 else ""
+            choices[code] = f"★ {code} ({pct}%{delta}) — {models}"
+        else:
+            choices[code] = f"★ {code} — {models}"
+    for item in brand_items:
+        code = item["device_code"]
+        if code not in choices:
+            models = ", ".join(item["models"]) or item["manufacturer"]
+            choices[code] = f"{code} — {models}"
+    field = vol.Required("device_code", default=next(iter(choices))) if choices else vol.Required("device_code")
+    return vol.Schema({field: vol.In(choices)})
 
 
 def review_schema(current):
-    feedback_mode = current.get("feedback_mode", "off")
+    feedback_mode = current.get("feedback_mode", "protocol")
+    if feedback_mode not in FEEDBACK_MODE_LABELS:
+        feedback_mode = "observe" if feedback_mode == "candidate" else "protocol"
     return vol.Schema({
         vol.Required("name", default=current.get("name", "SmartIR UFO-R4Z")): str,
         vol.Required("controller_data", default=current.get("controller_data", "zigbee2mqtt/0xb0e8e8fffe3b0dc6")): str,
-        vol.Optional("feedback", default=current.get("feedback", False)): bool,
-        vol.Optional("feedback_mode", default=feedback_mode): vol.In(["off", "observe", "candidate", "verified"]),
-        vol.Optional("tx_guard", default=current.get("tx_guard", 2.0)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
-        vol.Optional("stop_wait", default=current.get("stop_wait", 0.5)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
-        vol.Optional("rearm_delay", default=current.get("rearm_delay", 0.0)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
-        vol.Optional("converter_auto_rearm", default=current.get("converter_auto_rearm", False)): bool,
+        vol.Optional("feedback_mode", default=feedback_mode): _feedback_mode_selector(include_candidate=False),
         vol.Required("action", default="save"): vol.In({
             "test_on": "Test a valid ON state",
             "test_lower": "Test the lowest temperature",
@@ -92,10 +149,17 @@ async def validate_climate(hass, values, exclude=None):
     topic = validate_controller(hass, values["controller_data"], exclude)
     values["controller_data"] = topic
     profile = await hass.async_add_executor_job(load_profile, hass.config.config_dir, values["device_code"])
-    mode = values.get("feedback_mode", "off")
-    if values.get("feedback") and mode == "off":  # v1 boolean migration
-        mode = "verified"
+    mode = values.get("feedback_mode")
+    if mode is None:
+        mode = "verified" if values.get("feedback") else "off"
+    elif mode == "off" and values.get("feedback") is True:
+        mode = "verified"  # v1 boolean migration
     values["feedback_mode"] = mode
+    values["feedback"] = mode != "off"
+    values.setdefault("tx_guard", 2.0)
+    values.setdefault("stop_wait", 0.5)
+    values.setdefault("rearm_delay", 0.0)
+    values.setdefault("converter_auto_rearm", False)
     if mode != "off" and not (profile["references"] or profile.get("candidate_references")
                                or profile.get("probe_references")):
         raise ValueError("profile has no RX references")
@@ -151,37 +215,103 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="climate", data_schema=manufacturer_schema(catalog))
 
     async def async_step_climate_capture(self, user_input=None):
-        """Use one unlabeled physical press only to narrow the selected brand."""
+        """Use guided physical remote captures to rank matching library codes."""
         current = getattr(self, "_capture", {})
         errors = {}
         if user_input is not None:
             try:
                 topic = validate_controller(self.hass, user_input["controller_data"])
-                raw = await capture_profile(self.hass, {"tx_enabled": False}, topic)
-                result = await self.hass.async_add_executor_job(
-                    match_bundled_manufacturer, self._manufacturer, raw["timings"])
-            except (HomeAssistantError, ValueError, OSError, TimeoutError):
-                errors["base"] = "capture_failed"
+            except ValueError:
+                errors["base"] = "invalid_profile_or_controller"
             else:
-                self._capture = {**user_input, "controller_data": topic}
-                self._shortlisted_codes = [item["device_code"] for item in result["candidates"]]
-                self._match_status = result["status"]
-                return await self.async_step_climate_code()
+                try:
+                    raw = await capture_profile(self.hass, {"tx_enabled": False}, topic)
+                    timings = signed_timings(raw["timings"])
+                    result = await self._match_with_brand_fallback(timings)
+                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                    errors["base"] = "capture_failed"
+                else:
+                    self._capture = {**user_input, "controller_data": topic}
+                    self._capture_timings = [timings]
+                    self._matched_candidates = result["candidates"]
+                    self._shortlisted_codes = [item["device_code"] for item in result["candidates"]]
+                    self._match_status = result["status"]
+                    return await self.async_step_climate_capture_second()
         return self.async_show_form(
             step_id="climate_capture", data_schema=capture_schema(current), errors=errors,
             description_placeholders={"manufacturer": self._manufacturer})
 
+    async def _match_with_brand_fallback(self, *frames):
+        first = frames[0]
+        extra = list(frames[1:])
+        result = await self.hass.async_add_executor_job(
+            partial(match_bundled_manufacturer, self._manufacturer, first, limit=5, extra_timings_us=extra))
+        detected = result.get("detected_brand")
+        if result["status"] == "unknown" and detected and detected.strip().lower() != self._manufacturer.strip().lower():
+            catalog = await self.hass.async_add_executor_job(bundled_catalog)
+            if any(item["manufacturer"].strip().lower() == detected.strip().lower() for item in catalog):
+                fallback = await self.hass.async_add_executor_job(
+                    partial(match_bundled_manufacturer, detected, first, limit=5, extra_timings_us=extra))
+                if fallback["candidates"]:
+                    self._manufacturer = detected
+                    return fallback
+        return result
+
+    async def async_step_climate_capture_second(self, user_input=None):
+        """Optionally capture a Temp+ press to confirm temperature-bit encoding."""
+        errors = {}
+        first_timings = getattr(self, "_capture_timings", [()])[0]
+        if user_input is not None:
+            action = user_input["action"]
+            if action == "retry":
+                return await self.async_step_climate_capture()
+            if action == "continue":
+                return await self.async_step_climate_code()
+            try:
+                raw2 = await capture_profile(
+                    self.hass, {"tx_enabled": False}, self._capture["controller_data"])
+                timings2 = signed_timings(raw2["timings"])
+                result = await self._match_with_brand_fallback(first_timings, timings2)
+            except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                errors["base"] = "capture_failed"
+            else:
+                self._capture_timings = [first_timings, timings2]
+                self._matched_candidates = result["candidates"]
+                self._shortlisted_codes = [item["device_code"] for item in result["candidates"]]
+                self._match_status = result["status"]
+                return await self.async_step_climate_code()
+        return self.async_show_form(
+            step_id="climate_capture_second",
+            data_schema=capture_second_schema(),
+            errors=errors,
+            description_placeholders={
+                "manufacturer": self._manufacturer,
+                "pulses": str(len(first_timings)),
+                "first_status": getattr(self, "_match_status", "unknown"),
+                "first_match_count": str(len(getattr(self, "_matched_candidates", ()))),
+            })
+
     async def async_step_climate_code(self, user_input=None):
         catalog = await self.hass.async_add_executor_job(bundled_catalog)
+        capture = getattr(self, "_capture", {})
         if user_input is not None:
             self._climate = {"device_code": user_input["device_code"]}
-            self._remote_model = getattr(self, "_capture", {}).get("remote_model")
+            if capture.get("controller_data"):
+                self._climate["controller_data"] = capture["controller_data"]
+            self._remote_model = capture.get("remote_model")
             return await self.async_step_climate_review()
+        matched = getattr(self, "_matched_candidates", None) or getattr(self, "_shortlisted_codes", ())
+        captures = getattr(self, "_capture_timings", ())
         return self.async_show_form(
             step_id="climate_code",
-            data_schema=code_schema(catalog, self._manufacturer, getattr(self, "_shortlisted_codes", ())),
-            description_placeholders={"manufacturer": self._manufacturer,
-                                      "matching": getattr(self, "_match_status", "unknown")})
+            data_schema=code_schema(catalog, self._manufacturer, matched),
+            description_placeholders={
+                "manufacturer": self._manufacturer,
+                "matching": getattr(self, "_match_status", "unknown"),
+                "matched_count": str(len(matched)),
+                "captures": str(len(captures)),
+                "pulses": ", ".join(str(len(item)) for item in captures) or "0",
+            })
 
     async def async_step_climate_review(self, user_input=None):
         current = getattr(self, "_climate", {})
@@ -190,6 +320,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         values = current
         if user_input is not None:
             values = {**current, **user_input}
+            if "feedback_mode" in user_input and "feedback" not in user_input:
+                values["feedback"] = user_input["feedback_mode"] != "off"
             try:
                 await validate_climate(self.hass, values)
             except (ValueError, OSError):
@@ -290,15 +422,16 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
         climate = entry.data.get("kind") == "climate"
         errors = {}
         if user_input is not None:
+            submitted = dict(user_input)
             try:
                 if climate:
                     # Topic is the identity. Change it by removing/adding the climate entry.
-                    if user_input["controller_data"] != entry.data["controller_data"]:
+                    if submitted["controller_data"] != entry.data["controller_data"]:
                         raise ValueError("controller identity cannot change")
-                    await validate_climate(self.hass, user_input, entry.entry_id)
+                    await validate_climate(self.hass, submitted, entry.entry_id)
             except (ValueError, OSError):
                 errors["base"] = "invalid_profile_or_controller"
             else:
-                return self.async_create_entry(title="", data=user_input)
+                return self.async_create_entry(title="", data=submitted)
         return self.async_show_form(step_id="init", errors=errors,
                                    data_schema=(climate_schema if climate else updater_schema)(current))

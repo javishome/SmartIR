@@ -12,10 +12,23 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.exceptions import HomeAssistantError
 
 from .controller import AbstractController
+from .ir_decoder import decode_profile_protocol
 from .ir_matcher import match
 from .ir_profile import MAX_BYTES, broadlink_tx, signal, signed_timings
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _same_tx_state(rx_state, tx_state):
+    if not isinstance(rx_state, dict) or not isinstance(tx_state, dict):
+        return False
+    if rx_state.get("power") != tx_state.get("power"):
+        return False
+    return all(
+        rx_state.get(field) == tx_state.get(field)
+        for field in ("mode", "fan", "swing", "temperature")
+        if rx_state.get(field) is not None
+    )
 
 
 def validate_topic(topic):
@@ -51,6 +64,7 @@ class ZS06Controller(AbstractController):
         self.connected = False
         self.feedback = False
         self.apply_matches = True
+        self.apply_protocol = False
         self.profile = None
         self.apply = None
         self.probe_apply = None
@@ -78,8 +92,9 @@ class ZS06Controller(AbstractController):
         self.pause_until = None
         self.state_changed = None
 
-    async def async_start(self, profile, apply, *, feedback=False, apply_matches=True, guard=2.0, stop_wait=0.5,
-                          probe_apply=None, rearm_delay=None, converter_auto_rearm=False, state_changed=None):
+    async def async_start(self, profile, apply, *, feedback=False, apply_matches=True, apply_protocol=False,
+                          guard=2.0, stop_wait=0.5, probe_apply=None, rearm_delay=None, converter_auto_rearm=False,
+                          state_changed=None):
         if not self.closed:
             return
         owners = self.hass.data.setdefault("smartir_zs06", {})
@@ -97,6 +112,7 @@ class ZS06Controller(AbstractController):
         owners[self.topic] = self
         self.closed = False
         self.profile, self.apply, self.feedback, self.apply_matches = profile, apply, feedback, apply_matches
+        self.apply_protocol = bool(apply_protocol)
         self.probe_apply = probe_apply
         self.state_changed = state_changed
         self.guard, self.stop_wait = guard, stop_wait
@@ -250,26 +266,58 @@ class ZS06Controller(AbstractController):
         # One timestamp candidate is not proof of one physical button press.
         candidates = self.profile.get("candidate_references", self.profile.get("probe_references", ()))
         candidate_index = self.profile.get("candidate_match_index", self.profile.get("probe_match_index", {}))
+        result = match(timings, self.profile["match_index"], **self.profile["matcher"])
+        self.stats[result["status"]] += 1
+
+        proto = None
+        if not (result["status"] == "matched" and result["applyable"]) and self.profile.get("protocols"):
+            proto = decode_profile_protocol(timings, self.profile)
+
         if candidates and self.probe_apply:
             try:
                 diagnostic = match(timings, candidate_index, **self.profile["matcher"])
+                if diagnostic["status"] == "unknown" and proto is not None:
+                    diagnostic = {
+                        "status": "matched",
+                        "state": proto["state"],
+                        "applyable": True,
+                        "reason": "protocol_decode",
+                        "protocol": proto["protocol"],
+                        "source": "protocol",
+                        "candidates": [],
+                    }
                 self.probe_apply(diagnostic, datetime.fromtimestamp(stamp, timezone.utc).isoformat())
             except Exception:
                 self.stats["probe_failed"] += 1
                 _LOGGER.exception("ZS06 diagnostic probe failed for %s", self.topic)
-        result = match(timings, self.profile["match_index"], **self.profile["matcher"])
-        self.stats[result["status"]] += 1
+
+        applied_state = applied_source = applied_meta = None
         if result["status"] == "matched" and result["applyable"] and self.apply_matches:
+            applied_state, applied_source = result["state"], "verified"
+        elif proto is not None and self.apply_protocol:
+            self.stats["protocol_matched"] += 1
+            applied_state, applied_source, applied_meta = proto["state"], "protocol", proto
+
+        if applied_state is not None:
             received_at = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
             if self.busy:
                 # Keep a different remote state during TX/guard; same-state echo
                 # cannot be distinguished from a real press in this window.
-                if result["state"] != self.tx_state:
-                    self.pending_remote = (result["state"], received_at)
+                if not _same_tx_state(applied_state, self.tx_state):
+                    self.pending_remote = (applied_state, received_at, applied_source, applied_meta)
                 else:
                     self.stats["possible_echo"] += 1
             else:
-                self.apply(result["state"], received_at)
+                self._invoke_apply(applied_state, received_at, source=applied_source, meta=applied_meta)
+
+    def _invoke_apply(self, state, received_at, source="verified", meta=None):
+        if source == "verified" and meta is None:
+            self.apply(state, received_at)
+            return
+        try:
+            self.apply(state, received_at, source=source, meta=meta)
+        except TypeError:
+            self.apply(state, received_at)
 
     async def send(self, command, state=None):
         if not self.profile or not self.profile["tx_enabled"]:
@@ -386,7 +434,7 @@ class ZS06Controller(AbstractController):
             pending, self.pending_remote = self.pending_remote, None
             self._schedule_arm(self.rearm_delay)
             if pending and not self.closed and self.connected:
-                self.apply(*pending)
+                self._invoke_apply(*pending)
 
     async def async_close(self):
         if self.closed:

@@ -149,6 +149,33 @@ def compress(out: io.FileIO, data: bytes, level=2):
             emit_distance_block(out, length, distance)
 
 
+def decode_broadlink_bytes(packet: bytes) -> list[int]:
+    """Decode raw Broadlink IR packet bytes directly into microsecond timings."""
+    if len(packet) < 4:
+        raise ValueError("Broadlink packet too short")
+    dec = []
+    unit = BRDLNK_UNIT
+    length = packet[2] | (packet[3] << 8)
+    end = length + 4
+    i = 4
+    while i < end:
+        if i >= len(packet):
+            raise ValueError("Truncated Broadlink IR payload")
+        val = packet[i]
+        if val == 0:
+            if i + 1 >= len(packet):
+                raise ValueError("Truncated extended Broadlink pulse")
+            if i + 2 >= len(packet):
+                val = packet[i + 1]
+            else:
+                val = (packet[i + 1] << 8) | packet[i + 2]
+            i += 3
+        else:
+            i += 1
+        dec.append(ceil(val / unit))
+    return dec
+
+
 def get_raw_from_broadlink(string):
     dec = []
     unit = BRDLNK_UNIT  # 32.84ms units, or 2^-15s

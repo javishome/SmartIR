@@ -8,7 +8,8 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 from .ir_matcher import compile_references, match, state_key
-from .broadlink2tuya import encode_ir, get_raw_from_broadlink
+from .ir_decoder import decode_ac_ir, infer_profile_protocols
+from .broadlink2tuya import decode_broadlink_bytes, encode_ir
 from .codes_loader import list_climate_catalog, load_codebook_text
 
 CONTROLLER = "Zigbee2MQTT-ZS06"
@@ -80,20 +81,23 @@ def compile_broadlink_codebook(code):
     source = json.loads(raw_text)
     if source.get("supportedController") != "Broadlink" or source.get("commandsEncoding") != "Base64":
         raise ValueError("experimentalRxCodebook: expected Broadlink Base64 library")
-    references, invalid = [], []
+    references, invalid, decoded_cache = [], [], {}
     for name, state, command in _codebook_leaves(source.get("commands")):
         try:
             if state is None or not isinstance(command, str):
                 raise ValueError("unsupported command shape")
-            packet = base64.b64decode(command, validate=True)
-            if len(packet) < 8 or packet[:2] != b"\x26\x00":
-                raise ValueError("invalid packet header")
-            length = int.from_bytes(packet[2:4], "little")
-            if not 3 <= length <= 8192 or len(packet) < 4 + length:
-                raise ValueError("invalid packet length")
-            raw = normalize_broadlink_raw(get_raw_from_broadlink(packet.hex()))
-            if not 3 <= len(raw) <= MAX_PULSES:
-                raise ValueError("invalid timings length")
+            raw = decoded_cache.get(command)
+            if raw is None:
+                packet = base64.b64decode(command, validate=True)
+                if len(packet) < 8 or packet[:2] != b"\x26\x00":
+                    raise ValueError("invalid packet header")
+                length = int.from_bytes(packet[2:4], "little")
+                if not 3 <= length <= 8192 or len(packet) < 4 + length:
+                    raise ValueError("invalid packet length")
+                raw = normalize_broadlink_raw(decode_broadlink_bytes(packet))
+                if not 3 <= len(raw) <= MAX_PULSES:
+                    raise ValueError("invalid timings length")
+                decoded_cache[command] = raw
         except (ValueError, TypeError, binascii.Error, IndexError, OverflowError):
             invalid.append(name)
             continue
@@ -187,6 +191,7 @@ def compile_legacy_profile(config_dir, code):
             "candidate_invalid": compiled["invalid"], "candidate_conflicts": compiled["conflicts"],
             "match_index": compile_references(references),
             "candidate_match_index": compile_references(compiled["candidate_references"]),
+            "protocols": infer_profile_protocols(compiled["candidate_references"]),
             "matcher": {"absolute_us": 100, "relative": .15, "margin": .25},
             "tx_encoding": "BroadlinkBase64", "tx_enabled": True, "legacy": True}
 
@@ -276,34 +281,240 @@ def write_verified_overlay(config_dir, code, state, reference_signal, remote_mod
     return path
 
 
-def match_bundled_manufacturer(manufacturer, timings_us, *, limit=3):
+def _normalize_match_timings(value):
+    """Accept unsigned timings or signed Z2M timings and return positive ints."""
+    if not isinstance(value, list) or not value:
+        return None
+    if any(type(t) in (int, float) and math.isfinite(t) and t < 0 for t in value):
+        try:
+            return signed_timings(value)
+        except ValueError:
+            return None
+    if not all(type(t) in (int, float) and math.isfinite(t) and 0 < t <= 65535 for t in value):
+        return None
+    return [int(round(t)) if isinstance(t, float) else t for t in value]
+
+
+def _strip_wakeup_preamble(timings_us):
+    """Strip an optional leading short wake-up burst before a >=12ms inter-frame gap."""
+    for i in range(1, min(16, len(timings_us)), 2):
+        if timings_us[i] >= 12000:
+            if all(timings_us[j] < 1200 for j in range(0, i, 2)) and len(timings_us) - (i + 1) >= 21:
+                return timings_us[i + 1:]
+            break
+    return timings_us
+
+
+def _diff_space_indices(a, b, absolute_us=100, relative=0.15):
+    """Return space-pulse indices that clearly flipped between two equal-length frames."""
+    if len(a) != len(b):
+        return None
+    return frozenset(
+        i for i in range(1, len(a), 2)
+        if abs(a[i] - b[i]) > 1.5 * (absolute_us + relative * (a[i] if a[i] < b[i] else b[i]))
+    )
+
+
+def _best_temp_delta_jaccard(obs_diff, core_len, refs_with_core):
+    """Score how closely a 2-press Temp+ bit delta matches adjacent codebook temperatures."""
+    by_family = {}
+    for ref, core in refs_with_core:
+        state = ref["state"]
+        if state.get("power") == "on" and state.get("temperature") is not None and len(core) == core_len:
+            family = (state.get("mode"), state.get("fan"), state.get("swing"))
+            by_family.setdefault(family, {})[state["temperature"]] = core
+    best_jacc = 0.0
+    for tmap in by_family.values():
+        for temp, raw_a in tmap.items():
+            for step in (1.0, 0.5):
+                raw_b = tmap.get(temp + step)
+                if raw_b is None:
+                    continue
+                cdiff = _diff_space_indices(raw_a, raw_b)
+                if not cdiff:
+                    continue
+                jacc = len(obs_diff & cdiff) / len(obs_diff | cdiff)
+                if jacc > best_jacc:
+                    best_jacc = jacc
+    return best_jacc
+
+
+def _score_frame_against_refs(rx, rx_core, by_raw_len, by_core_len, tuning):
+    """Match one frame against raw lengths first, then wake-up-stripped core lengths."""
+    abs_us, rel = tuning["absolute_us"], tuning["relative"]
+    best = None
+    for is_core, target, idx_map in ((False, rx, by_raw_len), (True, rx_core, by_core_len)):
+        n = len(target)
+        pool = idx_map.get(n)
+        if not pool or n < 3:
+            continue
+        max_marks = max(1, n // 40)
+        max_tot = int(n * 0.15)
+        best_tot = max_tot
+        t0, t1 = target[0], target[1]
+        pfx = min(16, n)
+        for ref, raw, core in pool:
+            cand = core if is_core else raw
+            if (abs(t0 - cand[0]) > 1.5 * (abs_us + rel * (t0 if t0 < cand[0] else cand[0]))
+                    or abs(t1 - cand[1]) > 1.5 * (abs_us + rel * (t1 if t1 < cand[1] else cand[1]))):
+                continue
+            mark_fails = space_fails = 0
+            worst_pass = 0.0
+            limit_tot = best_tot
+            for i in range(n):
+                a, b = target[i], cand[i]
+                diff = abs(a - b)
+                thr = abs_us + rel * (a if a < b else b)
+                if diff > thr:
+                    if i % 2 == 0:
+                        mark_fails += 1
+                        if mark_fails > max_marks:
+                            break
+                    else:
+                        space_fails += 1
+                    if mark_fails + space_fails > limit_tot:
+                        break
+                else:
+                    err = diff / thr
+                    if err > worst_pass:
+                        worst_pass = err
+            else:
+                pfx_fails = sum(
+                    1 for i in range(pfx)
+                    if abs(target[i] - cand[i]) > (abs_us + rel * (target[i] if target[i] < cand[i] else cand[i]))
+                )
+                if pfx_fails > 2:
+                    continue
+                tot = mark_fails + space_fails
+                similarity = 1.0 - tot / n
+                diff_len_core = is_core and len(raw) != len(rx)
+                core_penalty = 1 if diff_len_core else 0
+                is_exact = (tot == 0 and not diff_len_core)
+                cand_score = (tot, core_penalty, worst_pass, similarity, is_exact, ref)
+                if best is None or cand_score[:3] < best[:3]:
+                    best = cand_score
+                    best_tot = tot
+        if best is not None and not is_core and best[0] == 0:
+            break
+    if best is None:
+        return None
+    return {
+        "total_fails": best[0],
+        "worst": best[2],
+        "similarity": best[3],
+        "is_exact": best[4],
+        "ref": best[5],
+    }
+
+
+def match_bundled_manufacturer(manufacturer, timings_us, *, limit=3, extra_timings_us=()):
     """Rank TX-derived candidates within one brand; never select or apply a code."""
-    if not isinstance(manufacturer, str) or not manufacturer or not 1 <= limit <= 10:
+    if not isinstance(manufacturer, str) or not manufacturer.strip() or not 1 <= limit <= 10:
         raise ValueError("manufacturer/limit: invalid")
+    if isinstance(extra_timings_us, (str, bytes, dict)):
+        raise ValueError("extra_timings_us: expected sequence of timing lists")
+    mfr_clean = manufacturer.strip()
+    primary = _normalize_match_timings(timings_us)
+    if primary is None:
+        return {"status": "unknown", "source": "candidate", "manufacturer": mfr_clean,
+                "state": None, "candidates": [], "checked_codes": 0,
+                "skipped_codes": [], "reason": "invalid_timings", "captured_frames": 0}
+    raw_frames = [primary]
+    for extra in extra_timings_us:
+        norm = _normalize_match_timings(extra)
+        if norm is not None:
+            raw_frames.append(norm)
+    frames = [(frame, _strip_wakeup_preamble(frame)) for frame in raw_frames]
+    target_lens = {len(seq) for pair in frames for seq in pair}
+
     tuning = {"absolute_us": 100, "relative": .15, "margin": .25}
     matches, skipped, checked = [], [], 0
+    mfr_lower = mfr_clean.lower()
     for item in bundled_catalog():
-        if item["manufacturer"] != manufacturer:
+        if item["manufacturer"].strip().lower() != mfr_lower:
             continue
         checked += 1
         try:
             compiled = compile_broadlink_codebook(item["device_code"])
-            result = match(timings_us, compile_references(compiled["candidate_references"]), **tuning)
         except ValueError:
             skipped.append(item["device_code"])
             continue
-        if result["status"] == "matched":
-            best = result["candidates"][0]
-            matches.append({"device_code": item["device_code"], "state": best["state"],
-                            "worst": best["worst"], "applyable": best["applyable"]})
-    matches.sort(key=lambda item: (item["worst"], item["device_code"]))
-    status = "unknown" if not matches else "candidate"
-    if len(matches) > 1 and matches[1]["worst"] - matches[0]["worst"] <= tuning["margin"]:
-        status = "ambiguous"
-    return {"status": status, "source": "candidate", "manufacturer": manufacturer,
+        by_raw_len, by_core_len = {}, {}
+        refs_with_core = []
+        for ref in compiled["candidate_references"]:
+            raw = ref["timings_us"]
+            core = _strip_wakeup_preamble(raw)
+            refs_with_core.append((ref, core))
+            if len(raw) in target_lens:
+                by_raw_len.setdefault(len(raw), []).append((ref, raw, core))
+            if len(core) in target_lens:
+                by_core_len.setdefault(len(core), []).append((ref, raw, core))
+        if not by_raw_len and not by_core_len:
+            continue
+
+        frame_hits = []
+        for rx, rx_core in frames:
+            hit = _score_frame_against_refs(rx, rx_core, by_raw_len, by_core_len, tuning)
+            if hit is not None:
+                frame_hits.append(hit)
+        if not frame_hits:
+            continue
+
+        matched_frames = len(frame_hits)
+        failed_pulses = sum(hit["total_fails"] for hit in frame_hits)
+        similarity = sum(hit["similarity"] for hit in frame_hits) / matched_frames
+        worst = max(hit["worst"] for hit in frame_hits)
+        match_type = (
+            "exact"
+            if matched_frames == len(frames) and all(hit["is_exact"] for hit in frame_hits)
+            else "protocol"
+        )
+        delta_match = 0.0
+        if len(frames) >= 2 and matched_frames >= 2:
+            obs_diff = _diff_space_indices(frames[0][1], frames[1][1],
+                                           tuning["absolute_us"], tuning["relative"])
+            if obs_diff:
+                delta_match = _best_temp_delta_jaccard(obs_diff, len(frames[0][1]), refs_with_core)
+        best_ref = frame_hits[-1]["ref"]
+        matches.append({
+            "device_code": item["device_code"],
+            "state": best_ref["state"],
+            "worst": worst,
+            "applyable": best_ref["applyable"],
+            "match_type": match_type,
+            "similarity": round(similarity, 4),
+            "failed_pulses": failed_pulses,
+            "matched_frames": matched_frames,
+            "delta_match": round(delta_match, 3),
+        })
+
+    matches.sort(key=lambda item: (
+        -item["matched_frames"],
+        0 if item["match_type"] == "exact" else 1,
+        round(1.0 - item["similarity"], 4),
+        -round(item["delta_match"], 2),
+        item["worst"],
+        item["device_code"],
+    ))
+    if not matches:
+        status = "unknown"
+    elif matches[0]["match_type"] == "exact":
+        if (len(matches) > 1 and matches[1]["match_type"] == "exact"
+                and matches[1]["matched_frames"] == matches[0]["matched_frames"]
+                and matches[1]["worst"] - matches[0]["worst"] <= tuning["margin"]):
+            status = "ambiguous"
+        else:
+            status = "candidate"
+    else:
+        status = "protocol"
+    decoded = decode_ac_ir(raw_frames[-1])
+    detected_brand = decoded["brand"] if (decoded and decoded.get("checksum_ok")) else None
+    detected_protocol = decoded["protocol"] if (decoded and decoded.get("checksum_ok")) else None
+    return {"status": status, "source": "candidate", "manufacturer": mfr_clean,
             "state": matches[0]["state"] if status == "candidate" else None,
             "candidates": matches[:limit], "checked_codes": checked,
-            "skipped_codes": skipped}
+            "skipped_codes": skipped, "captured_frames": len(frames),
+            "detected_brand": detected_brand, "detected_protocol": detected_protocol}
 
 
 def broadlink_tx(value):
@@ -317,7 +528,7 @@ def broadlink_tx(value):
         length = int.from_bytes(packet[2:4], "little")
         if length < 3 or length > 8192 or len(packet) < 4 + length:
             raise ValueError("tx: invalid Broadlink packet length")
-        raw = normalize_broadlink_raw(get_raw_from_broadlink(packet.hex()))
+        raw = normalize_broadlink_raw(decode_broadlink_bytes(packet))
         if not 3 <= len(raw) <= MAX_PULSES:
             raise ValueError("tx: invalid Broadlink timings length")
         return encode_ir(value)
@@ -457,6 +668,7 @@ def validate_profile(data):
             "probe_conflicts": probe["conflicts"],
             "match_index": match_index,
             "probe_match_index": compile_references(probe["references"]),
+            "protocols": frozenset(),
             "tx_encoding": tx_encoding,
             "tx_enabled": True in tx_flags}
 
