@@ -12,7 +12,7 @@ from homeassistant.components.fan import (
 from homeassistant.const import (
     CONF_NAME, STATE_OFF, STATE_ON, STATE_UNKNOWN)
 from homeassistant.core import Event, EventStateChangedData, callback
-from homeassistant.helpers.event import async_track_state_change, async_track_state_change_event
+from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util.percentage import (
@@ -165,7 +165,7 @@ class SmartIRFan(FanEntity, RestoreEntity):
         self._on_by_remote = False
         self._last_state = STATE_OFF
 
-        self.hass.async_create_task(self.async_initialize_controller())
+        self._controller = None
 
     async def async_initialize_controller(self):
         # Init the IR/RF controller
@@ -198,9 +198,11 @@ class SmartIRFan(FanEntity, RestoreEntity):
             if 'last_on_speed' in last_state.attributes:
                 self._last_on_speed = last_state.attributes['last_on_speed']
 
-            if self._power_sensor:
-                async_track_state_change_event(self.hass, self._power_sensor, 
-                                               self._async_power_sensor_changed)
+        if self._power_sensor:
+            self.async_on_remove(async_track_state_change_event(self.hass, self._power_sensor,
+                                           self._async_power_sensor_changed))
+
+        await self.async_initialize_controller()
 
     @property
     def unique_id(self):
@@ -333,7 +335,7 @@ class SmartIRFan(FanEntity, RestoreEntity):
                 self._last_state = self.state
 
     @callback
-    async def _async_power_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
+    def _async_power_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle power sensor changes."""
         entity_id = event.data["entity_id"]
         old_state = event.data["old_state"]

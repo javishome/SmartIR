@@ -61,6 +61,7 @@ If you want HACS to handle installation and updates, add SmartIR as a [custom re
 
 ## Platform setup instructions
 Click on the links below for instructions on how to configure each platform.
+* [Hướng dẫn cài đặt & sử dụng SmartIR cho bộ Zigbee IR UFO-R4Z (JAVIS HC)](smartir-ufo-r4z-install-guide.md)
 * [Climate platform](/docs/CLIMATE.md)
 * [Media Player platform](/docs/MEDIA_PLAYER.md)
 * [Fan platform](/docs/FAN.md)

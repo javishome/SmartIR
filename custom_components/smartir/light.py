@@ -202,9 +202,9 @@ class SmartIRLight(LightEntity, RestoreEntity):
                 self._colortemp = last_state.attributes[ATTR_COLOR_TEMP_KELVIN]
 
         if self._power_sensor:
-            async_track_state_change_event(
+            self.async_on_remove(async_track_state_change_event(
                 self.hass, self._power_sensor, self._async_power_sensor_changed
-            )
+            ))
 
     @property
     def unique_id(self):
@@ -367,7 +367,7 @@ class SmartIRLight(LightEntity, RestoreEntity):
                 _LOGGER.exception(e)
 
     @callback
-    async def _async_power_sensor_changed(self, event):
+    def _async_power_sensor_changed(self, event):
         """Handle power sensor changes."""
         new_state = event.data["new_state"]
         if new_state is None:

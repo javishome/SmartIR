@@ -30,6 +30,11 @@ EASYIOT_COMMANDS_ENCODING = [ENC_HEX]
 
 def get_controller(hass, controller, encoding, controller_data, delay):
     """Return a controller compatible with the specification provided."""
+    # Lazy import keeps legacy backends independent of MQTT RX lifecycle.
+    if controller == "Zigbee2MQTT-ZS06":
+        from .zs06 import ZS06Controller
+        return ZS06Controller(hass, controller, encoding, controller_data, delay)
+
     controllers = {
         BROADLINK_CONTROLLER: BroadlinkController,
         XIAOMI_CONTROLLER: XiaomiController,

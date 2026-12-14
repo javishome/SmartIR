@@ -184,7 +184,7 @@ class SmartIRMediaPlayer(MediaPlayerEntity, RestoreEntity):
 
         self._temp_lock = asyncio.Lock()
 
-        self.hass.async_create_task(self.async_initialize_controller())
+        self._controller = None
 
     async def async_initialize_controller(self):
         # Init the IR/RF controller
@@ -206,6 +206,8 @@ class SmartIRMediaPlayer(MediaPlayerEntity, RestoreEntity):
 
         if last_state is not None:
             self._state = last_state.state
+
+        await self.async_initialize_controller()
 
     @property
     def should_poll(self):

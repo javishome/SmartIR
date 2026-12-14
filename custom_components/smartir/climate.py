@@ -12,10 +12,13 @@ from homeassistant.const import (
     CONF_NAME, STATE_ON, STATE_OFF, STATE_UNKNOWN, STATE_UNAVAILABLE, ATTR_TEMPERATURE,
     PRECISION_TENTHS, PRECISION_HALVES, PRECISION_WHOLE)
 from homeassistant.core import Event, EventStateChangedData, callback
-from homeassistant.helpers.event import async_track_state_change, async_track_state_change_event
+from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
 from . import COMPONENT_ABS_DIR, Helper
+from .ir_profile import CONTROLLER as ZS06_CONTROLLER
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.const import UnitOfTemperature
 from .controller import get_controller
 from homeassistant.components.mqtt import async_subscribe
 
@@ -180,11 +183,35 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
     )])
 
 
+async def async_setup_entry(hass, entry, async_add_entities):
+    config = {**entry.data, **entry.options}
+    profile = hass.data["smartir"][entry.entry_id]
+    config = {CONF_DELAY: DEFAULT_DELAY, CONF_MQTT: False, **config,
+              CONF_UNIQUE_ID: entry.entry_id, "rx_profile": profile}
+    async_add_entities([SmartIRClimate(hass, config, profile["data"])])
+
+
 class SmartIRClimate(ClimateEntity, RestoreEntity):
+    _enable_turn_on_off_backwards_compatibility = False
+
     def __init__(self, hass, config, device_data):
         _LOGGER.debug(
             f"SmartIRClimate init started for device {config.get(CONF_NAME)} supported models {device_data['supportedModels']}")
         self.hass = hass
+        self._rx_profile = config.get("rx_profile")
+        self._legacy_profile = bool(self._rx_profile and self._rx_profile.get("legacy"))
+        if self._rx_profile:
+            self._attr_should_poll = False
+        self._feedback_mode = config.get("feedback_mode", "verified" if config.get("feedback") else "off")
+        self._feedback = self._feedback_mode != "off"
+        self._guard = config.get("tx_guard", 2.0)
+        self._stop_wait = config.get("stop_wait", 0.5)
+        self._rearm_delay = config.get("rearm_delay", 0.0)
+        self._converter_auto_rearm = bool(config.get("converter_auto_rearm", False))
+        self._state_source = "initial"
+        self._last_rx = None
+        self._last_1692_probe = None
+        self._last_feedback = None
         self._unique_id = config.get(CONF_UNIQUE_ID)
         self._model = config.get(CONF_MODEL)
         self._name = config.get(CONF_NAME)
@@ -199,16 +226,20 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._power_sensor_restore_state = config.get(CONF_POWER_SENSOR_RESTORE_STATE)
         self._manufacturer = device_data['manufacturer']
         self._supported_models = device_data['supportedModels']
-        if(self._mqtt == True):
+        if self._rx_profile:
+            self._supported_controller = ZS06_CONTROLLER
+        elif(self._mqtt == True):
             self._supported_controller = "MQTT"
         else:
             self._supported_controller = device_data['supportedController']
-        self._commands_encoding = device_data['commandsEncoding']
+        self._commands_encoding = "RawTimings" if self._rx_profile else device_data['commandsEncoding']
         self._min_temperature = device_data['minTemperature']
         self._max_temperature = device_data['maxTemperature']
         self._precision = device_data['precision'] 
 
-        valid_hvac_modes = [x for x in device_data['operationModes'] if x in HVAC_MODES]
+        valid_hvac_modes = [x for x in device_data['operationModes'] if x in HVAC_MODES and
+                            (not self._legacy_profile or any(ref["state"].get("mode") == x
+                                                            for ref in self._rx_profile["candidate_references"]))]
 
         self._operation_modes = [HVACMode.OFF] + valid_hvac_modes
         self._fan_modes = device_data['fanModes']
@@ -224,11 +255,14 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._current_temperature = None
         self._current_humidity = None
 
-        self._unit = hass.config.units.temperature_unit
+        self._unit = (UnitOfTemperature.CELSIUS if self._rx_profile
+                      else hass.config.units.temperature_unit)
 
         # Supported features
         self._support_flags = SUPPORT_FLAGS
         self._support_swing = False
+        if self._rx_profile and not self._rx_profile["tx_enabled"]:
+            self._support_flags = ClimateEntityFeature(0)
 
         if self._swing_modes:
             self._support_flags = self._support_flags | ClimateEntityFeature.SWING_MODE
@@ -238,7 +272,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._temp_lock = asyncio.Lock()
         self._on_by_remote = False
 
-        self.hass.async_create_task(self.async_initialize_controller())
+        self._controller = None
 
     async def async_initialize_controller(self):
         # Init the IR/RF controller
@@ -248,6 +282,18 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             self._commands_encoding,
             self._controller_data,
             self._delay)
+        if self._supported_controller == ZS06_CONTROLLER:
+            try:
+                await self._controller.async_start(
+                    self._rx_profile, self._apply_remote_state, feedback=self._feedback,
+                    apply_matches=self._feedback_mode == "verified",
+                    guard=self._guard, stop_wait=self._stop_wait,
+                    probe_apply=self._record_1692_probe,
+                    rearm_delay=self._rearm_delay,
+                    converter_auto_rearm=self._converter_auto_rearm)
+            except BaseException:
+                await self._controller.async_close()
+                raise
         # If controller is EAYIOT, then
         if self._supported_controller == EASYIOT_CONTROLLER:
             await set_controller(self)
@@ -258,9 +304,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         async def message_handler(msg):
             await self.async_received_message(msg)
 
-        await async_subscribe(
+        self.async_on_remove(await async_subscribe(
             self.hass, self._topic, message_handler
-        )
+        ))
 
     async def async_received_message(self, msg):
         """Handle messages received on zigbee2mqtt/0xf4b3b1fffe45fda8/set topic."""
@@ -316,33 +362,131 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         last_state = await self.async_get_last_state()
 
         if last_state is not None:
-            self._hvac_mode = last_state.state
-            self._current_fan_mode = last_state.attributes['fan_mode']
+            if last_state.state in self._operation_modes:
+                self._hvac_mode = last_state.state
+            self._state_source = 'restored'
+            self._current_fan_mode = last_state.attributes.get('fan_mode', self._current_fan_mode)
             self._current_swing_mode = last_state.attributes.get('swing_mode')
-            self._target_temperature = last_state.attributes['temperature']
+            self._target_temperature = last_state.attributes.get('temperature', self._target_temperature)
 
             if 'last_on_operation' in last_state.attributes:
                 self._last_on_operation = last_state.attributes['last_on_operation']
 
         if self._temperature_sensor:
-            async_track_state_change_event(self.hass, self._temperature_sensor, 
-                                           self._async_temp_sensor_changed)
+            self.async_on_remove(async_track_state_change_event(self.hass, self._temperature_sensor,
+                                           self._async_temp_sensor_changed))
 
             temp_sensor_state = self.hass.states.get(self._temperature_sensor)
             if temp_sensor_state and temp_sensor_state.state != STATE_UNKNOWN:
                 self._async_update_temp(temp_sensor_state)
 
         if self._humidity_sensor:
-            async_track_state_change_event(self.hass, self._humidity_sensor, 
-                                           self._async_humidity_sensor_changed)
+            self.async_on_remove(async_track_state_change_event(self.hass, self._humidity_sensor,
+                                           self._async_humidity_sensor_changed))
 
             humidity_sensor_state = self.hass.states.get(self._humidity_sensor)
             if humidity_sensor_state and humidity_sensor_state.state != STATE_UNKNOWN:
                 self._async_update_humidity(humidity_sensor_state)
 
         if self._power_sensor:
-            async_track_state_change_event(self.hass, self._power_sensor, 
-                                           self._async_power_sensor_changed)
+            self.async_on_remove(async_track_state_change_event(self.hass, self._power_sensor,
+                                           self._async_power_sensor_changed))
+
+        await self.async_initialize_controller()
+
+    async def async_will_remove_from_hass(self):
+        if self._rx_profile and self._controller is not None:
+            await self._controller.async_close()
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _apply_remote_state(self, state, received_at):
+        """Apply inferred state directly. Never route RX through a TX setter."""
+        if state["power"] == "off":
+            self._hvac_mode = HVACMode.OFF
+        else:
+            self._hvac_mode = state["mode"]
+            self._last_on_operation = state["mode"]
+            if state.get("fan") is not None:
+                self._current_fan_mode = state["fan"]
+            if state.get("swing") is not None:
+                self._current_swing_mode = state["swing"]
+            if state["temperature"] is not None:
+                self._target_temperature = state["temperature"]
+        self._state_source = "remote_rx"
+        self._last_rx = received_at
+        self._last_feedback = {"status": "matched", "source": "verified",
+                               "device_code": self._device_code, "state": state,
+                               "nearest": [], "received_at": received_at}
+        self.async_write_ha_state()
+
+    @callback
+    def _record_1692_probe(self, result, received_at):
+        """Expose TX-derived similarity without asserting or applying remote state."""
+        nearest = result["candidates"][:2]
+        self._last_1692_probe = {
+            "status": result["status"],
+            "state": result["state"],
+            "nearest_unverified": [
+                {"state": candidate["state"], "worst": round(candidate["worst"], 3),
+                 "failed_pulses": candidate["failed_pulses"]} for candidate in nearest],
+            "received_at": received_at,
+        }
+        self._last_feedback = {"status": result["status"], "source": "candidate",
+                               "device_code": self._device_code,
+                               "state": result["state"], "nearest": self._last_1692_probe["nearest_unverified"],
+                               "received_at": received_at}
+        self.async_write_ha_state()
+
+    def _require_tx(self):
+        if self._rx_profile and not self._rx_profile["tx_enabled"]:
+            raise HomeAssistantError("This profile is RX-only; independent TX templates are required")
+
+    def _swing_modes_for(self, mode, fan):
+        branch = self._commands.get(mode, {}).get(fan, {})
+        return list(branch) if branch and all(isinstance(value, dict) for value in branch.values()) else []
+
+    def _fans_for(self, mode):
+        if self._legacy_profile:
+            usable = {ref["state"].get("fan") for ref in self._rx_profile["candidate_references"]
+                      if ref["state"].get("mode") == mode}
+            return [fan for fan in self._commands.get(mode, {}) if fan in usable]
+        return list(self._commands.get(mode, {}))
+
+    def _command_for_state(self, mode, temperature, fan, swing=None):
+        if mode == HVACMode.OFF:
+            return self._commands["off"]
+        branch = self._commands[mode][fan]
+        if self._legacy_profile and self._swing_modes_for(mode, fan):
+            branch = branch[swing]
+        return branch[format(temperature, "g")]
+
+    def _valid_swing(self, mode, fan, swing=None):
+        swings = self._swing_modes_for(mode, fan)
+        return (swing if swing in swings else (swings[0] if swings else None))
+
+    async def _send_v2_state(self, mode, temperature, fan, swing=None):
+        self._require_tx()
+        try:
+            swing = self._valid_swing(mode, fan, swing)
+            command = self._command_for_state(mode, temperature, fan, swing)
+        except (KeyError, TypeError, ValueError) as err:
+            raise HomeAssistantError("No TX template for the requested state") from err
+        state = ({"power": "off", "mode": None, "fan": None, "temperature": None}
+                 if mode == HVACMode.OFF else
+                 {"power": "on", "mode": mode, "fan": fan, "swing": swing,
+                  "temperature": temperature})
+        last_rx = self._last_rx
+        await self._controller.send({"tx": command} if self._legacy_profile else command, state=state)
+        if self._last_rx != last_rx:
+            return  # A different remote state captured during guard takes precedence.
+        # Optimistic after publish + experimental guard; never an AC acknowledgment.
+        self._hvac_mode, self._target_temperature, self._current_fan_mode = mode, temperature, fan
+        self._current_swing_mode = swing
+        if mode != HVACMode.OFF:
+            self._last_on_operation = mode
+        self._state_source = "ha_tx_optimistic"
+        self.async_write_ha_state()
 
     @property
     def unique_id(self):
@@ -409,6 +553,10 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def fan_modes(self):
         """Return the list of available fan modes."""
+        if self._rx_profile:
+            mode = (self._hvac_mode if self._hvac_mode != HVACMode.OFF else
+                    self._last_on_operation or self._operation_modes[1])
+            return self._fans_for(mode)
         return self._fan_modes
 
     @property
@@ -419,6 +567,10 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def swing_modes(self):
         """Return the swing modes currently supported for this device."""
+        if self._rx_profile:
+            mode = (self._hvac_mode if self._hvac_mode != HVACMode.OFF else
+                    self._last_on_operation or self._operation_modes[1])
+            return self._swing_modes_for(mode, self._current_fan_mode)
         return self._swing_modes
 
     @property
@@ -445,6 +597,17 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     def extra_state_attributes(self):
         """Platform specific attributes."""
         return {
+            **({'temperature': self._target_temperature, 'fan_mode': self._current_fan_mode}
+               if self._rx_profile and not self._rx_profile['tx_enabled'] else {}),
+            **({'state_source': self._state_source, 'last_remote_rx': self._last_rx}
+               if self._rx_profile else {}),
+            **({'smartir_1692_probe': self._last_1692_probe,
+                'smartir_1692_invalid_codes': len(self._rx_profile['probe_invalid'])}
+               if self._rx_profile and self._rx_profile.get('probe_references') else {}),
+            **({'smartir_feedback': self._last_feedback,
+                'smartir_feedback_invalid_commands': len(self._rx_profile.get('candidate_invalid', self._rx_profile.get('probe_invalid', ()))),
+                'smartir_feedback_verified_states': len(self._rx_profile['references'])}
+               if self._rx_profile and self._last_feedback else {}),
             'last_on_operation': self._last_on_operation,
             'device_code': self._device_code,
             'manufacturer': self._manufacturer,
@@ -455,6 +618,29 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_temperature(self, **kwargs):
         """Set new target temperatures."""
+        self._require_tx()
+        if self._rx_profile:
+            temperature = kwargs.get(ATTR_TEMPERATURE)
+            if temperature is None:
+                return
+            mode = kwargs.get(ATTR_HVAC_MODE, self._hvac_mode)
+            if mode == HVACMode.OFF:
+                # Validate against the last-on matrix even when only adjusting the setpoint.
+                last_mode = self._last_on_operation or self._operation_modes[1]
+                fans = self._fans_for(last_mode)
+                fan = self._current_fan_mode if self._current_fan_mode in fans else next(iter(fans), None)
+                branch = self._commands.get(last_mode, {}).get(fan, {})
+                if self._legacy_profile and self._swing_modes_for(last_mode, fan):
+                    branch = branch.get(self._valid_swing(last_mode, fan, self._current_swing_mode), {})
+                if format(temperature, "g") not in branch:
+                    raise HomeAssistantError("Unsupported setpoint")
+                self._target_temperature = temperature
+                self.async_write_ha_state()
+                return
+            fans = self._fans_for(mode)
+            fan = self._current_fan_mode if self._current_fan_mode in fans else next(iter(fans), None)
+            await self._send_v2_state(mode, temperature, fan, self._current_swing_mode)
+            return
         hvac_mode = kwargs.get(ATTR_HVAC_MODE)
         temperature = kwargs.get(ATTR_TEMPERATURE)
 
@@ -485,6 +671,13 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_hvac_mode(self, hvac_mode):
         """Set operation mode."""
+        self._require_tx()
+        if self._rx_profile:
+            fan = self._current_fan_mode
+            if hvac_mode != HVACMode.OFF and fan not in self._fans_for(hvac_mode):
+                fan = self._fans_for(hvac_mode)[0]
+            await self._send_v2_state(hvac_mode, self._target_temperature, fan, self._current_swing_mode)
+            return
         last_state = self._hvac_mode
         self._hvac_mode = hvac_mode
 
@@ -509,6 +702,17 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_fan_mode(self, fan_mode):
         """Set fan mode."""
+        self._require_tx()
+        if self._rx_profile:
+            if fan_mode not in self.fan_modes:
+                raise HomeAssistantError("Unsupported fan mode")
+            if self._hvac_mode == HVACMode.OFF:
+                self._current_fan_mode = fan_mode
+                self._current_swing_mode = self._valid_swing(self._last_on_operation, fan_mode, self._current_swing_mode)
+                self.async_write_ha_state()
+            else:
+                await self._send_v2_state(self._hvac_mode, self._target_temperature, fan_mode, self._current_swing_mode)
+            return
         self._current_fan_mode = fan_mode
 
         if not self._hvac_mode.lower() == HVACMode.OFF:
@@ -524,6 +728,17 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_swing_mode(self, swing_mode):
         """Set swing mode."""
+        self._require_tx()
+        if self._rx_profile:
+            if swing_mode not in self.swing_modes:
+                raise HomeAssistantError("Unsupported swing mode")
+            if self._hvac_mode == HVACMode.OFF:
+                self._current_swing_mode = swing_mode
+                self.async_write_ha_state()
+            else:
+                await self._send_v2_state(self._hvac_mode, self._target_temperature,
+                                          self._current_fan_mode, swing_mode)
+            return
         self._current_swing_mode = swing_mode
 
         if not self._hvac_mode.lower() == HVACMode.OFF:
@@ -561,6 +776,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             await self.async_set_hvac_mode(self._operation_modes[1])
 
     async def send_command(self):
+        self._require_tx()
         async with self._temp_lock:
             try:
                 self._on_by_remote = False
@@ -588,7 +804,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 _LOGGER.exception(e)
 
     @callback
-    async def _async_temp_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
+    def _async_temp_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle temperature sensor changes."""
         new_state = event.data["new_state"]   
         if new_state is None:
@@ -599,7 +815,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self.async_write_ha_state()
 
     @callback
-    async def _async_humidity_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
+    def _async_humidity_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle humidity sensor changes."""
         new_state = event.data["new_state"]
         if new_state is None:
@@ -610,7 +826,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self.async_write_ha_state()
 
     @callback
-    async def _async_power_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
+    def _async_power_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle power sensor changes."""
         entity_id = event.data["entity_id"]
         old_state = event.data["old_state"]

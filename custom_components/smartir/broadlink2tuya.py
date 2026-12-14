@@ -9,7 +9,14 @@ from math import ceil
 BRDLNK_UNIT = 269 / 8192
 
 # MAIN API
-filter = lambda x: [i for i in x if i < 65535]
+def filter(raw_all):
+    """Preserve interior mid-frame gaps (clamped to uint16) while trimming trailing sentinels/even tail."""
+    trimmed = list(raw_all)
+    while trimmed and trimmed[-1] >= 65535:
+        trimmed.pop()
+    if len(trimmed) % 2 == 0 and len(trimmed) > 1:
+        trimmed.pop()
+    return [min(t, 65535) for t in trimmed if t > 0]
 
 
 def encode_ir(command: str) -> str:

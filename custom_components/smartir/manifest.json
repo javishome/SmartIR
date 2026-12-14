@@ -3,14 +3,18 @@
   "name": "SmartIR",
   "documentation": "https://bitbucket.org/javisco/71_smartir",
   "dependencies": [],
-  "codeowners": ["@smartHomeHub"],
-  "requirements": ["aiofiles>=0.6.0"],
-  "homeassistant": "2024.10.0",
-  "version": "1.18.1",
+  "codeowners": [
+    "@smartHomeHub"
+  ],
+  "requirements": [
+    "aiofiles>=0.6.0"
+  ],
+  "homeassistant": "2024.12.0",
+  "version": "1.18.1.post5",
   "config_flow": true,
   "updater": {
-    "version": "1.18.1",
-    "releaseNotes": "-- Removes legacy imports to the fan component",
+    "version": "1.18.1.post5",
+    "releaseNotes": "JAVIS full SmartIR 1692 mode/fan test matrix for UFO-R4Z; in-place updater disabled",
     "files": [
       "__init__.py",
       "climate.py",
@@ -21,7 +25,16 @@
       "manifest.json",
       "services.yaml",
       "broadlink2tuya.py",
-      "config_flow.py"
+      "config_flow.py",
+      "ir_matcher.py",
+      "ir_profile.py",
+      "zs06.py",
+      "strings.json",
+      "translations/en.json",
+      "translations/vi.json"
     ]
-  }
+  },
+  "after_dependencies": [
+    "mqtt"
+  ]
 }

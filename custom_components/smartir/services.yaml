@@ -1,4 +1,4 @@
 check_updates:
-  description: Check for SmartIR updates.
+  description: Check for SmartIR updates (informational only).
 update_component:
-  description: Update SmartIR component.
+  description: Disabled in the JAVIS feedback fork. Install a reviewed bundle manually.

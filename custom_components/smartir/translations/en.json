@@ -1,0 +1,92 @@
+{
+  "title": "SmartIR",
+  "config": {
+    "step": {
+      "user": {
+        "title": "SmartIR",
+        "menu_options": {
+          "climate": "UFO-R4Z climate (experimental)",
+          "updater": "Existing updater settings"
+        }
+      },
+      "updater": {
+        "title": "SmartIR updater",
+        "data": {
+          "check_updates": "Check for updates",
+          "update_branch": "Update branch"
+        }
+      },
+      "climate": {
+        "title": "Choose air-conditioner brand",
+        "data": {
+          "manufacturer": "Brand"
+        }
+      },
+      "climate_capture": {
+        "title": "Identify {manufacturer} remote",
+        "description": "Click Submit, then press any key on the physical remote once within 30 seconds. This only narrows the code list; it does not change climate state.",
+        "data": {
+          "controller_data": "MQTT base topic (without /set)",
+          "remote_model": "Remote or air-conditioner model (optional)"
+        }
+      },
+      "climate_code": {
+        "title": "Choose library code",
+        "description": "{manufacturer}: matching result is {matching}; select the model/code to try.",
+        "data": {
+          "device_code": "Model / library code"
+        }
+      },
+      "climate_review": {
+        "title": "Review and test",
+        "description": "Test sends one real IR command. Then capture that same physical remote state twice before saving a verified overlay. {tested}",
+        "data": {
+          "name": "Name",
+          "controller_data": "MQTT base topic (without /set)",
+          "feedback": "Enable remote feedback",
+          "feedback_mode": "Feedback mode",
+          "tx_guard": "Post-TX guard (seconds)",
+          "stop_wait": "STOP delay (seconds)",
+          "rearm_delay": "Re-arm delay after RX (seconds)",
+          "converter_auto_rearm": "Converter auto re-arm (Z2M 2.14.3 opt-in)",
+          "action": "Action: test, capture reference/holdout, or save"
+        }
+      }
+    },
+    "error": {
+      "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for an RX-only profile. Options cannot change the controller topic.",
+      "test_failed": "The test command was not sent. Check the MQTT topic/controller and try again.",
+      "capture_failed": "No fresh remote capture arrived in time. Check the controller topic, then try again.",
+      "test_required": "First send a test command, then capture the exact same state from the physical remote.",
+      "holdout_failed": "The second capture did not match the labeled reference. No climate state or overlay was changed.",
+      "overlay_failed": "The verified overlay was not saved (it may already exist). Existing captures were left unchanged."
+    },
+    "abort": {
+      "single_instance_allowed": "Updater settings already exist.",
+      "already_configured": "This controller is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "SmartIR options",
+        "data": {
+          "name": "Name",
+          "device_code": "External profile number",
+          "controller_data": "MQTT base topic (without /set)",
+          "feedback": "Enable experimental remote feedback",
+          "feedback_mode": "Feedback mode",
+          "tx_guard": "Experimental post-TX guard (seconds)",
+          "stop_wait": "Experimental STOP delay (seconds)",
+          "rearm_delay": "Re-arm delay after RX (seconds)",
+          "converter_auto_rearm": "Converter auto re-arm (Z2M 2.14.3 opt-in)",
+          "check_updates": "Check for updates",
+          "update_branch": "Update branch"
+        }
+      }
+    },
+    "error": {
+      "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change."
+    }
+  }
+}

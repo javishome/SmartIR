@@ -1,0 +1,92 @@
+{
+  "title": "SmartIR",
+  "config": {
+    "step": {
+      "user": {
+        "title": "SmartIR",
+        "menu_options": {
+          "climate": "Climate UFO-R4Z (thử nghiệm)",
+          "updater": "Thiết lập updater hiện có"
+        }
+      },
+      "updater": {
+        "title": "SmartIR updater",
+        "data": {
+          "check_updates": "Kiểm tra cập nhật",
+          "update_branch": "Nhánh cập nhật"
+        }
+      },
+      "climate": {
+        "title": "Chọn hãng điều hòa",
+        "data": {
+          "manufacturer": "Hãng"
+        }
+      },
+      "climate_capture": {
+        "title": "Nhận diện remote {manufacturer}",
+        "description": "Bấm Gửi, rồi bấm một phím bất kỳ trên remote thật trong 30 giây. Bước này chỉ thu hẹp danh sách mã, không đổi trạng thái climate.",
+        "data": {
+          "controller_data": "MQTT base topic (không có /set)",
+          "remote_model": "Model remote hoặc điều hòa (không bắt buộc)"
+        }
+      },
+      "climate_code": {
+        "title": "Chọn mã thư viện",
+        "description": "{manufacturer}: kết quả matching là {matching}; chọn model/mã cần thử.",
+        "data": {
+          "device_code": "Model / mã thư viện"
+        }
+      },
+      "climate_review": {
+        "title": "Xem lại và thử",
+        "description": "Thử sẽ phát đúng một lệnh IR thật. Sau đó capture cùng trạng thái từ remote thật hai lần trước khi lưu overlay verified. {tested}",
+        "data": {
+          "name": "Tên",
+          "controller_data": "MQTT base topic (không có /set)",
+          "feedback": "Bật phản hồi remote",
+          "feedback_mode": "Chế độ phản hồi",
+          "tx_guard": "Guard sau TX (giây)",
+          "stop_wait": "Chờ STOP (giây)",
+          "rearm_delay": "Độ trễ bật lại mắt thu sau RX (giây)",
+          "converter_auto_rearm": "Tự bật lại mắt thu trên Z2M (opt-in Z2M 2.14.3)",
+          "action": "Thao tác: thử, capture reference/holdout, hoặc lưu"
+        }
+      }
+    },
+    "error": {
+      "invalid_profile_or_controller": "Profile/controller không hợp lệ, topic đã có climate, hoặc RX-only đang tắt feedback. Không đổi được topic trong Options.",
+      "test_failed": "Không gửi được lệnh thử. Kiểm tra topic MQTT/controller rồi thử lại.",
+      "capture_failed": "Không nhận được capture remote mới kịp thời. Kiểm tra topic/controller rồi thử lại.",
+      "test_required": "Hãy phát lệnh thử trước, rồi capture đúng trạng thái đó từ remote thật.",
+      "holdout_failed": "Capture lần hai không khớp reference có nhãn. Climate và overlay không bị thay đổi.",
+      "overlay_failed": "Không lưu được overlay verified (có thể đã tồn tại). Capture có sẵn không bị ghi đè."
+    },
+    "abort": {
+      "single_instance_allowed": "Updater settings already exist.",
+      "already_configured": "This controller is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "SmartIR options",
+        "data": {
+          "name": "Tên",
+          "device_code": "Số profile ngoài integration",
+          "controller_data": "MQTT base topic (không có /set)",
+          "feedback": "Bật phản hồi remote thử nghiệm",
+          "feedback_mode": "Chế độ phản hồi",
+          "tx_guard": "Guard sau TX thử nghiệm (giây)",
+          "stop_wait": "Chờ STOP thử nghiệm (giây)",
+          "rearm_delay": "Độ trễ bật lại mắt thu sau RX (giây)",
+          "converter_auto_rearm": "Tự bật lại mắt thu trên Z2M (opt-in Z2M 2.14.3)",
+          "check_updates": "Kiểm tra cập nhật",
+          "update_branch": "Nhánh cập nhật"
+        }
+      }
+    },
+    "error": {
+      "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change."
+    }
+  }
+}
