@@ -22,6 +22,8 @@ def main():
         target = config / "custom_components" / "smartir"
         target.mkdir(parents=True)
         (target / "manifest.json").write_text("old")
+        (target / "codes" / "climate").mkdir(parents=True)
+        (target / "codes" / "climate" / "90002.json").write_text("custom samsung")
         profile = config / "javis_ir" / "codes" / "climate" / "90001.json"
         profile.parent.mkdir(parents=True)
         profile.write_text("old profile")
@@ -42,9 +44,11 @@ def main():
                 (stage / "profile.json").write_text("new profile")
             run(SWAP, config, deploy_id, mode, env)
             assert (target / "manifest.json").read_text() == deploy_id
+            assert (target / "codes" / "climate" / "90002.json").read_text() == "custom samsung"
             assert profile.read_text() == ("new profile" if mode else "old profile")
             run(ROLLBACK, config, deploy_id, env=env)
             assert (target / "manifest.json").read_text() == "old"
+            assert (target / "codes" / "climate" / "90002.json").read_text() == "custom samsung"
             assert profile.read_text() == "old profile"
 
         profile.unlink()

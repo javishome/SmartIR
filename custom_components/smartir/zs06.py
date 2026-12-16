@@ -90,11 +90,13 @@ class ZS06Controller(AbstractController):
         self.feedback_paused = False
         self.pause_timer = None
         self.pause_until = None
+        self._pause_deadline = None
+        self.reset_learning_on_start = False
         self.state_changed = None
 
     async def async_start(self, profile, apply, *, feedback=False, apply_matches=True, apply_protocol=False,
                           guard=2.0, stop_wait=0.5, probe_apply=None, rearm_delay=None, converter_auto_rearm=False,
-                          state_changed=None):
+                          state_changed=None, reset_learning_on_start=False):
         if not self.closed:
             return
         owners = self.hass.data.setdefault("smartir_zs06", {})
@@ -115,6 +117,7 @@ class ZS06Controller(AbstractController):
         self.apply_protocol = bool(apply_protocol)
         self.probe_apply = probe_apply
         self.state_changed = state_changed
+        self.reset_learning_on_start = bool(reset_learning_on_start)
         self.guard, self.stop_wait = guard, stop_wait
         self.started = time.time()
         try:
@@ -151,7 +154,10 @@ class ZS06Controller(AbstractController):
                 task.cancel()
             return
         self.started = time.time()  # reject cached frames predating this connection
-        self._schedule_arm(0)
+        if self.feedback:
+            self._schedule_arm(0)
+        elif self.reset_learning_on_start and not self.busy and not self.feedback_paused:
+            self._task(self._disarm())
 
     def _cancel_timer(self):
         if self.timer:
@@ -213,6 +219,14 @@ class ZS06Controller(AbstractController):
             if self.timer is None:
                 self._schedule_arm(self.watchdog)
 
+    async def _disarm(self):
+        try:
+            async with self.lock:
+                if not self.closed and self.connected and not self.feedback and not self.busy and not self.feedback_paused:
+                    await self._publish({"learn_ir_code": "OFF"})
+        except Exception:
+            _LOGGER.warning("ZS06 disarm request failed for %s", self.topic)
+
     @callback
     def _receive(self, msg):
         if self.closed or not self.connected or msg.topic != self.topic:
@@ -270,7 +284,8 @@ class ZS06Controller(AbstractController):
         self.stats[result["status"]] += 1
 
         proto = None
-        if not (result["status"] == "matched" and result["applyable"]) and self.profile.get("protocols"):
+        if not (result["status"] == "matched" and result["applyable"]) and (
+                self.profile.get("protocols") or self.profile.get("auto_decoder")):
             proto = decode_profile_protocol(timings, self.profile)
 
         if candidates and self.probe_apply:
@@ -352,10 +367,11 @@ class ZS06Controller(AbstractController):
                     raise HomeAssistantError("IR controller is closed")
                 if self.busy:
                     raise HomeAssistantError("IR controller is busy; retry after current operation")
+                already_paused = self.feedback_paused
                 self.feedback_paused = True
                 self._cancel_timer()
                 self._cancel_pause_timer()
-                if self.connected:
+                if self.connected and not already_paused:
                     try:
                         if self.converter_auto_rearm:
                             await self._publish({"auto_rearm_after_rx": "OFF"})
@@ -367,6 +383,7 @@ class ZS06Controller(AbstractController):
                         self._notify_state_changed()
                         raise
                 self.pause_timer = asyncio.get_running_loop().call_later(timeout, self._pause_timeout_due)
+                self._pause_deadline = time.monotonic() + timeout
                 self.pause_until = datetime.fromtimestamp(time.time() + timeout, timezone.utc).isoformat()
                 self.stats["pause_enabled"] += 1
                 self._notify_state_changed()
@@ -374,10 +391,16 @@ class ZS06Controller(AbstractController):
 
         async with self.lock:
             self._cancel_pause_timer()
+            self._pause_deadline = None
             self.pause_until = None
             self.feedback_paused = False
             self.started = time.time()  # ignore frames captured during external learning
             self.stats["pause_resumed"] += 1
+            if self.connected and not self.feedback and not self.busy:
+                try:
+                    await self._publish({"learn_ir_code": "OFF"})
+                except Exception:
+                    _LOGGER.warning("ZS06 resume disarm failed for %s", self.topic)
             if self.connected and self.feedback and not self.busy:
                 self._schedule_arm(0)
             self._notify_state_changed()
@@ -385,7 +408,16 @@ class ZS06Controller(AbstractController):
     async def _transaction(self, *, tx=None, state=None, timeout=30):
         # Reject competing operations instead of queuing stale commands/captures.
         if self.feedback_paused:
-            raise HomeAssistantError("IR controller is paused for external learning")
+            if self._pause_deadline is not None:
+                remaining = max(1, round(self._pause_deadline - time.monotonic()))
+                raise HomeAssistantError(
+                    f"IR controller is paused for external learning (auto-resumes in {remaining}s; "
+                    "open SmartIR Configure or call smartir.set_feedback_pause with paused=false to resume now)"
+                )
+            raise HomeAssistantError(
+                "IR controller is paused for external learning "
+                "(open SmartIR Configure or call smartir.set_feedback_pause with paused=false to resume now)"
+            )
         if self.busy or self.closed or not self.connected or time.monotonic() < self.guard_until:
             raise HomeAssistantError("IR controller is busy or disconnected")
         self.busy = True
@@ -441,6 +473,7 @@ class ZS06Controller(AbstractController):
             return
         self.closed = True
         self.feedback_paused = False
+        self._pause_deadline = None
         self.pause_until = None
         self._cancel_timer()
         self._cancel_pause_timer()

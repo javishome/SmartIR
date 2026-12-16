@@ -78,6 +78,9 @@ restore_on_error() {
   fi
   exit "$status"
 }
+if [ -d "$target/codes" ] && [ ! -e "$stage/smartir/codes" ]; then
+  cp -Rp "$target/codes" "$stage/smartir/codes"
+fi
 trap restore_on_error 0
 mv "$target" "$backup/smartir"
 if [ "$with_profile" = 1 ] && [ "$(cat "$backup/had-profile")" = 1 ]; then

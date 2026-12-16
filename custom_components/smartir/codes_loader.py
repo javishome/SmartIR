@@ -28,7 +28,7 @@ def _validate_lookup(platform: str, device_code: int | str) -> str:
     raise ValueError("Invalid device_code")
 
 
-def _broadlink_catalog_item(device_code: int, source: dict) -> dict | None:
+def _broadlink_catalog_item(device_code: int, source: dict, *, custom: bool = False) -> dict | None:
     if (source.get("supportedController"), source.get("commandsEncoding")) != ("Broadlink", "Base64"):
         return None
     manufacturer = source.get("manufacturer")
@@ -40,6 +40,7 @@ def _broadlink_catalog_item(device_code: int, source: dict) -> dict | None:
         "device_code": device_code,
         "manufacturer": manufacturer,
         "models": tuple(source.get("supportedModels", ())),
+        "custom": bool(custom),
     }
 
 
@@ -99,6 +100,7 @@ def list_climate_catalog(
                                 "device_code": code,
                                 "manufacturer": manufacturer,
                                 "models": tuple(item.get("models", ())),
+                                "custom": False,
                             }
             else:
                 for name in sorted(names):
@@ -126,7 +128,7 @@ def list_climate_catalog(
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if isinstance(source, dict):
-                item = _broadlink_catalog_item(int(path.stem), source)
+                item = _broadlink_catalog_item(int(path.stem), source, custom=True)
                 if item is not None:
                     by_code[item["device_code"]] = item
 

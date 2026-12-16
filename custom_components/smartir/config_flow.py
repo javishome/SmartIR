@@ -52,9 +52,9 @@ def updater_schema(current):
     })
 
 
-def climate_schema(current):
+def climate_schema(current, *, is_paused=False):
     feedback_mode = current.get("feedback_mode", "verified" if current.get("feedback") else "off")
-    return vol.Schema({
+    fields = {
         vol.Required("name", default=current.get("name", "SmartIR UFO-R4Z")): str,
         vol.Required("device_code", default=current.get("device_code", 90001)): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Required("controller_data", default=current.get("controller_data", "zigbee2mqtt/0xb0e8e8fffe3b0dc6")): str,
@@ -65,7 +65,10 @@ def climate_schema(current):
         vol.Optional("stop_wait", default=current.get("stop_wait", 0.5)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
         vol.Optional("rearm_delay", default=current.get("rearm_delay", 0.0)): vol.All(vol.Coerce(float), vol.Range(min=0, max=30)),
         vol.Optional("converter_auto_rearm", default=current.get("converter_auto_rearm", False)): bool,
-    })
+    }
+    if is_paused:
+        fields[vol.Optional("resume_feedback", default=True)] = bool
+    return vol.Schema(fields)
 
 
 def manufacturer_schema(catalog):
@@ -100,17 +103,19 @@ def code_schema(catalog, manufacturer, shortlisted=()):
         if item is None or code in choices:
             continue
         models = ", ".join(item["models"]) or item["manufacturer"]
+        tag = " [Custom]" if item.get("custom") else ""
         if isinstance(entry, dict) and "similarity" in entry:
             pct = round(entry["similarity"] * 100)
             delta = ", Δ+" if entry.get("delta_match", 0) >= 0.5 else ""
-            choices[code] = f"★ {code} ({pct}%{delta}) — {models}"
+            choices[code] = f"★ {code}{tag} ({pct}%{delta}) — {models}"
         else:
-            choices[code] = f"★ {code} — {models}"
+            choices[code] = f"★ {code}{tag} — {models}"
     for item in brand_items:
         code = item["device_code"]
         if code not in choices:
             models = ", ".join(item["models"]) or item["manufacturer"]
-            choices[code] = f"{code} — {models}"
+            tag = " [Custom]" if item.get("custom") else ""
+            choices[code] = f"{code}{tag} — {models}"
     field = vol.Required("device_code", default=next(iter(choices))) if choices else vol.Required("device_code")
     return vol.Schema({field: vol.In(choices)})
 
@@ -420,18 +425,39 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
         entry = self._current_entry()
         current = {**entry.data, **entry.options}
         climate = entry.data.get("kind") == "climate"
+        active_ctrl = (
+            self.hass.data.get("smartir_zs06", {}).get(current.get("controller_data"))
+            if climate else None
+        )
+        is_paused = bool(active_ctrl and getattr(active_ctrl, "feedback_paused", False))
         errors = {}
         if user_input is not None:
             submitted = dict(user_input)
+            resume_feedback = bool(submitted.pop("resume_feedback", False))
             try:
                 if climate:
                     # Topic is the identity. Change it by removing/adding the climate entry.
                     if submitted["controller_data"] != entry.data["controller_data"]:
                         raise ValueError("controller identity cannot change")
                     await validate_climate(self.hass, submitted, entry.entry_id)
+                    if resume_feedback and is_paused and not getattr(active_ctrl, "closed", False):
+                        await active_ctrl.async_set_feedback_pause(False)
             except (ValueError, OSError):
                 errors["base"] = "invalid_profile_or_controller"
             else:
                 return self.async_create_entry(title="", data=submitted)
-        return self.async_show_form(step_id="init", errors=errors,
-                                   data_schema=(climate_schema if climate else updater_schema)(current))
+        pause_status = ""
+        if is_paused:
+            until = getattr(active_ctrl, "pause_until", None)
+            pause_status = (
+                f"IR controller is currently paused for external learning (auto-resumes at {until})."
+                if until else "IR controller is currently paused for external learning."
+            )
+        return self.async_show_form(
+            step_id="init",
+            errors=errors,
+            description_placeholders={"pause_status": pause_status},
+            data_schema=(
+                climate_schema(current, is_paused=is_paused) if climate else updater_schema(current)
+            ),
+        )

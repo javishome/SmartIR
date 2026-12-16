@@ -72,6 +72,7 @@
     "step": {
       "init": {
         "title": "SmartIR options",
+        "description": "{pause_status}",
         "data": {
           "name": "Tên",
           "device_code": "Số profile ngoài integration",
@@ -81,6 +82,7 @@
           "stop_wait": "Chờ STOP thử nghiệm (giây)",
           "rearm_delay": "Độ trễ bật lại mắt thu sau RX (giây)",
           "converter_auto_rearm": "Tự bật lại mắt thu trên Z2M (opt-in Z2M 2.14.3)",
+          "resume_feedback": "Mở lại điều khiển & phản hồi IR ngay (đang tạm dừng học lệnh ngoài)",
           "check_updates": "Kiểm tra cập nhật",
           "update_branch": "Nhánh cập nhật"
         }

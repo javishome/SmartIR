@@ -344,6 +344,76 @@ def _decode_toshiba72(sfs: list[list[int]]) -> dict | None:
     }
 
 
+def _samsung_section_checksum_ok(sec: list[int]) -> bool:
+    bit_count = (
+        bin(sec[0]).count("1")
+        + bin(sec[1] & 0x0F).count("1")
+        + bin(sec[2] >> 4).count("1")
+        + sum(bin(sec[idx]).count("1") for idx in range(3, 7))
+    )
+    actual = ((sec[2] & 0x0F) << 4) | (sec[1] >> 4)
+    return actual == ((~bit_count) & 0xFF)
+
+
+def _decode_samsung(unsigned: list[int]) -> dict | None:
+    """Decode 2- or 3-section Samsung AC frames directly from unsigned timings."""
+    n = len(unsigned)
+    if n < 231:
+        return None
+    pos = 2 if (unsigned[0] < 1200 and unsigned[1] >= 12000) else 0
+    sections = []
+    while pos + 115 <= n and len(sections) < 3:
+        if not (2000 <= unsigned[pos] <= 4000 and 7000 <= unsigned[pos + 1] <= 11000):
+            return None
+        bit_start = pos + 2
+        bits = [1 if unsigned[bit_start + 2 * k + 1] > 1000 else 0 for k in range(56)]
+        sections.append([sum(bits[off + b] << b for b in range(8)) for off in range(0, 56, 8)])
+        pos += 115
+        if pos < n:
+            if pos == n - 1:
+                pos = n
+                break
+            if not (1500 <= unsigned[pos] <= 10000):
+                return None
+            pos += 1
+    if len(sections) not in (2, 3) or pos != n:
+        return None
+    s0, sl = sections[0], sections[-1]
+    if s0[0] != 0x02 or sl[0] != 0x01 or (s0[1] & 0x0F) != 0x02 or (sl[1] & 0x0F) != 0x02:
+        return None
+    if len(sections) == 3 and (sections[1][0] != 0x01 or (sections[1][1] & 0x0F) != 0x02):
+        return None
+
+    checksum_ok = all(_samsung_section_checksum_ok(sec) for sec in sections)
+    power_on = ((s0[6] & 0x30) == 0x30) and ((sl[6] & 0x30) == 0x30)
+    if not power_on:
+        power, mode, temp, fan, swing_v = "OFF", "off", None, None, None
+    else:
+        power = "ON"
+        mode = {0: "auto", 1: "cool", 2: "dry", 3: "fan_only", 4: "heat"}.get((sl[5] >> 4) & 0x07, "unknown")
+        temp = None if mode == "fan_only" else float(16 + ((sl[4] >> 4) & 0x0F))
+        fan_bits = (sl[5] >> 1) & 0x07
+        if fan_bits == 0 and s0[5] == 0x20:
+            fan = "quiet"
+        else:
+            fan = {0: "auto", 2: "low", 4: "mid", 5: "high", 6: "auto", 7: "turbo"}.get(fan_bits, f"0x{fan_bits:X}")
+        swing_v = {0xA: "vertical", 0xB: "horizontal", 0xC: "both", 0xF: "off"}.get(sl[2] >> 4, f"0x{sl[2] >> 4:X}")
+
+    return {
+        "brand": "Samsung",
+        "protocol": "Samsung-AC",
+        "checksum_ok": checksum_ok,
+        "power": power,
+        "mode": mode,
+        "temperature": temp,
+        "fan": fan,
+        "swing_v": swing_v,
+        "swing_h": None,
+        "extra": {"sections": len(sections)},
+        "raw_hex": " | ".join(" ".join(f"{x:02X}" for x in sec) for sec in sections),
+    }
+
+
 DECODERS = (
     _decode_panasonic,
     _decode_mhi88,
@@ -355,6 +425,8 @@ DECODERS = (
     _decode_toshiba72,
 )
 
+RAW_DECODERS = (_decode_samsung,)
+
 
 def decode_ac_ir(timings: list) -> dict | None:
     """Decode signed or unsigned AC IR timings into a structured state dictionary."""
@@ -364,6 +436,11 @@ def decode_ac_ir(timings: list) -> dict | None:
     sfs = _split_subframes(unsigned)
     for decoder in DECODERS:
         decoded = decoder(sfs)
+        if decoded is not None:
+            decoded["pulses"] = len(unsigned)
+            return decoded
+    for raw_decoder in RAW_DECODERS:
+        decoded = raw_decoder(unsigned)
         if decoded is not None:
             decoded["pulses"] = len(unsigned)
             return decoded
@@ -458,18 +535,22 @@ def map_decoded_to_profile_state(decoded: dict, profile: dict) -> dict | None:
 
 
 def decode_profile_protocol(timings_us: list, profile: dict) -> dict | None:
-    """Decode timings and map to the profile state when checksum & protocol match."""
-    decoded = decode_ac_ir(timings_us)
-    if decoded is None:
-        return None
-    state = map_decoded_to_profile_state(decoded, profile)
-    if state is None:
-        return None
-    return {
-        "state": state,
-        "protocol": decoded["protocol"],
-        "brand": decoded["brand"],
-        "raw_temperature": decoded["temperature"],
-        "raw_fan": decoded["fan"],
-        "swing_v": decoded["swing_v"],
-    }
+    """Decode timings and map to the profile state via hardcoded or auto-inferred protocol."""
+    if profile.get("protocols"):
+        decoded = decode_ac_ir(timings_us)
+        if decoded is not None:
+            state = map_decoded_to_profile_state(decoded, profile)
+            if state is not None:
+                return {
+                    "state": state,
+                    "protocol": decoded["protocol"],
+                    "brand": decoded["brand"],
+                    "raw_temperature": decoded["temperature"],
+                    "raw_fan": decoded["fan"],
+                    "swing_v": decoded["swing_v"],
+                }
+    auto_decoder = profile.get("auto_decoder")
+    if auto_decoder is not None:
+        from .ir_auto_decoder import decode_auto_protocol
+        return decode_auto_protocol(timings_us, auto_decoder, profile)
+    return None

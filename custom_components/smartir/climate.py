@@ -262,7 +262,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                     probe_apply=self._record_1692_probe,
                     rearm_delay=self._rearm_delay,
                     converter_auto_rearm=self._converter_auto_rearm,
-                    state_changed=self.async_write_ha_state)
+                    state_changed=self.async_write_ha_state,
+                    reset_learning_on_start=True)
             except BaseException:
                 await self._controller.async_close()
                 raise
@@ -622,7 +623,13 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                if self._rx_profile and not self._rx_profile['tx_enabled'] else {}),
             **({'state_source': self._state_source, 'last_remote_rx': self._last_rx,
                 'smartir_feedback_mode': self._feedback_mode,
-                'smartir_feedback_protocols': sorted(self._rx_profile.get('protocols', ())),
+                'smartir_feedback_protocols': (
+                    sorted(self._rx_profile.get('protocols', ()))
+                    if self._rx_profile.get('protocols')
+                    else (['Auto-Inferred'] if self._rx_profile.get('auto_decoder') else [])
+                ),
+                **({'smartir_auto_decoder': self._rx_profile['auto_decoder'].get('summary')}
+                   if self._rx_profile.get('auto_decoder') else {}),
                 'feedback_paused': bool(self._controller and getattr(self._controller, 'feedback_paused', False)),
                 'feedback_pause_until': getattr(self._controller, 'pause_until', None)}
                if self._rx_profile else {}),

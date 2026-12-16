@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from datetime import datetime, timezone
 
+from .ir_auto_decoder import compile_auto_decoder, decode_auto_protocol
 from .ir_matcher import compile_references, match, state_key
 from .ir_decoder import decode_ac_ir, infer_profile_protocols
 from .broadlink2tuya import decode_broadlink_bytes, encode_ir
@@ -186,12 +187,15 @@ def compile_legacy_profile(config_dir, code):
     compiled = compile_broadlink_codebook(code)
     source = compiled["source"]
     references = _overlay_references(config_dir, code, source)
+    protocols = infer_profile_protocols(compiled["candidate_references"])
+    auto_decoder = None if protocols else compile_auto_decoder(compiled["candidate_references"])
     return {"data": source, "references": references,
             "candidate_references": compiled["candidate_references"],
             "candidate_invalid": compiled["invalid"], "candidate_conflicts": compiled["conflicts"],
             "match_index": compile_references(references),
             "candidate_match_index": compile_references(compiled["candidate_references"]),
-            "protocols": infer_profile_protocols(compiled["candidate_references"]),
+            "protocols": protocols,
+            "auto_decoder": auto_decoder,
             "matcher": {"absolute_us": 100, "relative": .15, "margin": .25},
             "tx_encoding": "BroadlinkBase64", "tx_enabled": True, "legacy": True}
 
@@ -305,6 +309,18 @@ def _strip_wakeup_preamble(timings_us):
     return timings_us
 
 
+def _samsung_2sec_core(core):
+    """Collapse a 3-section Samsung Power-ON core (347 pulses) to its 2-section state core (231 pulses)."""
+    if (len(core) != 347
+            or not all(2000 <= core[i] <= 4000 and 7000 <= core[i + 1] <= 11000 for i in (0, 116, 232))
+            or not all(1500 <= core[g] <= 10000 for g in (115, 231))):
+        return core
+    decoded = decode_ac_ir(core)
+    if decoded and decoded.get("protocol") == "Samsung-AC" and decoded.get("checksum_ok") and decoded.get("power") == "ON":
+        return core[:116] + core[232:]
+    return core
+
+
 def _diff_space_indices(a, b, absolute_us=100, relative=0.15):
     """Return space-pulse indices that clearly flipped between two equal-length frames."""
     if len(a) != len(b):
@@ -339,11 +355,14 @@ def _best_temp_delta_jaccard(obs_diff, core_len, refs_with_core):
     return best_jacc
 
 
-def _score_frame_against_refs(rx, rx_core, by_raw_len, by_core_len, tuning):
-    """Match one frame against raw lengths first, then wake-up-stripped core lengths."""
+def _score_frame_against_refs(rx, rx_core, by_raw_len, by_core_len, tuning, *, rx_canon=None):
+    """Match one frame against raw lengths first, then wake-up-stripped and canonical core lengths."""
     abs_us, rel = tuning["absolute_us"], tuning["relative"]
     best = None
-    for is_core, target, idx_map in ((False, rx, by_raw_len), (True, rx_core, by_core_len)):
+    passes = [(False, rx, by_raw_len), (True, rx_core, by_core_len)]
+    if rx_canon is not None and rx_canon is not rx_core:
+        passes.append((True, rx_canon, by_core_len))
+    for is_core, target, idx_map in passes:
         n = len(target)
         pool = idx_map.get(n)
         if not pool or n < 3:
@@ -424,8 +443,15 @@ def match_bundled_manufacturer(manufacturer, timings_us, *, limit=3, extra_timin
         norm = _normalize_match_timings(extra)
         if norm is not None:
             raw_frames.append(norm)
-    frames = [(frame, _strip_wakeup_preamble(frame)) for frame in raw_frames]
-    target_lens = {len(seq) for pair in frames for seq in pair}
+    frames = [
+        (frame, core, _samsung_2sec_core(core))
+        for frame in raw_frames
+        for core in (_strip_wakeup_preamble(frame),)
+    ]
+    target_lens = {len(seq) for triple in frames for seq in triple}
+    decoded = decode_ac_ir(raw_frames[-1])
+    detected_brand = decoded["brand"] if (decoded and decoded.get("checksum_ok")) else None
+    detected_protocol = decoded["protocol"] if (decoded and decoded.get("checksum_ok")) else None
 
     tuning = {"absolute_us": 100, "relative": .15, "margin": .25}
     matches, skipped, checked = [], [], 0
@@ -440,21 +466,24 @@ def match_bundled_manufacturer(manufacturer, timings_us, *, limit=3, extra_timin
             skipped.append(item["device_code"])
             continue
         by_raw_len, by_core_len = {}, {}
-        refs_with_core = []
+        refs_with_canon = []
         for ref in compiled["candidate_references"]:
             raw = ref["timings_us"]
             core = _strip_wakeup_preamble(raw)
-            refs_with_core.append((ref, core))
+            canon = _samsung_2sec_core(core)
+            refs_with_canon.append((ref, canon))
             if len(raw) in target_lens:
                 by_raw_len.setdefault(len(raw), []).append((ref, raw, core))
             if len(core) in target_lens:
                 by_core_len.setdefault(len(core), []).append((ref, raw, core))
+            if canon is not core and len(canon) in target_lens:
+                by_core_len.setdefault(len(canon), []).append((ref, raw, canon))
         if not by_raw_len and not by_core_len:
             continue
 
         frame_hits = []
-        for rx, rx_core in frames:
-            hit = _score_frame_against_refs(rx, rx_core, by_raw_len, by_core_len, tuning)
+        for rx, rx_core, rx_canon in frames:
+            hit = _score_frame_against_refs(rx, rx_core, by_raw_len, by_core_len, tuning, rx_canon=rx_canon)
             if hit is not None:
                 frame_hits.append(hit)
         if not frame_hits:
@@ -471,10 +500,18 @@ def match_bundled_manufacturer(manufacturer, timings_us, *, limit=3, extra_timin
         )
         delta_match = 0.0
         if len(frames) >= 2 and matched_frames >= 2:
-            obs_diff = _diff_space_indices(frames[0][1], frames[1][1],
+            obs_diff = _diff_space_indices(frames[0][2], frames[1][2],
                                            tuning["absolute_us"], tuning["relative"])
             if obs_diff:
-                delta_match = _best_temp_delta_jaccard(obs_diff, len(frames[0][1]), refs_with_core)
+                delta_match = _best_temp_delta_jaccard(obs_diff, len(frames[0][2]), refs_with_canon)
+        proto_match = bool(
+            detected_protocol and detected_protocol in infer_profile_protocols(compiled["candidate_references"])
+        )
+        is_custom = bool(item.get("custom", False))
+        if detected_protocol is None and is_custom and not proto_match:
+            auto_dec = compile_auto_decoder(compiled["candidate_references"])
+            if auto_dec is not None and all(decode_auto_protocol(frame, auto_dec) is not None for frame in raw_frames):
+                proto_match = True
         best_ref = frame_hits[-1]["ref"]
         matches.append({
             "device_code": item["device_code"],
@@ -486,10 +523,21 @@ def match_bundled_manufacturer(manufacturer, timings_us, *, limit=3, extra_timin
             "failed_pulses": failed_pulses,
             "matched_frames": matched_frames,
             "delta_match": round(delta_match, 3),
+            "custom": is_custom,
+            "proto_match": proto_match,
         })
+
+    def _is_custom_priority(entry):
+        return (
+            entry["custom"]
+            and entry["matched_frames"] == len(frames)
+            and (entry["proto_match"] or entry["match_type"] == "exact" or entry["similarity"] >= 0.98)
+        )
 
     matches.sort(key=lambda item: (
         -item["matched_frames"],
+        0 if _is_custom_priority(item) else 1,
+        0 if item["proto_match"] else 1,
         0 if item["match_type"] == "exact" else 1,
         round(1.0 - item["similarity"], 4),
         -round(item["delta_match"], 2),
@@ -501,15 +549,13 @@ def match_bundled_manufacturer(manufacturer, timings_us, *, limit=3, extra_timin
     elif matches[0]["match_type"] == "exact":
         if (len(matches) > 1 and matches[1]["match_type"] == "exact"
                 and matches[1]["matched_frames"] == matches[0]["matched_frames"]
+                and _is_custom_priority(matches[1]) == _is_custom_priority(matches[0])
                 and matches[1]["worst"] - matches[0]["worst"] <= tuning["margin"]):
             status = "ambiguous"
         else:
             status = "candidate"
     else:
         status = "protocol"
-    decoded = decode_ac_ir(raw_frames[-1])
-    detected_brand = decoded["brand"] if (decoded and decoded.get("checksum_ok")) else None
-    detected_protocol = decoded["protocol"] if (decoded and decoded.get("checksum_ok")) else None
     return {"status": status, "source": "candidate", "manufacturer": mfr_clean,
             "state": matches[0]["state"] if status == "candidate" else None,
             "candidates": matches[:limit], "checked_codes": checked,
@@ -669,6 +715,7 @@ def validate_profile(data):
             "match_index": match_index,
             "probe_match_index": compile_references(probe["references"]),
             "protocols": frozenset(),
+            "auto_decoder": None,
             "tx_encoding": tx_encoding,
             "tx_enabled": True in tx_flags}
 

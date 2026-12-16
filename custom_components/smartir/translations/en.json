@@ -72,6 +72,7 @@
     "step": {
       "init": {
         "title": "SmartIR options",
+        "description": "{pause_status}",
         "data": {
           "name": "Name",
           "device_code": "External profile number",
@@ -81,6 +82,7 @@
           "stop_wait": "Experimental STOP delay (seconds)",
           "rearm_delay": "Re-arm delay after RX (seconds)",
           "converter_auto_rearm": "Converter auto re-arm (Z2M 2.14.3 opt-in)",
+          "resume_feedback": "Resume IR now (currently paused for external learning)",
           "check_updates": "Check for updates",
           "update_branch": "Update branch"
         }
