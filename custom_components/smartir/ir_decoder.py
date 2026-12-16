@@ -530,6 +530,8 @@ def map_decoded_to_profile_state(decoded: dict, profile: dict) -> dict | None:
     else:
         usable_fans = list(commands_mode)
     fan = _map_fan(decoded.get("fan"), usable_fans)
+    if fan is None and len(usable_fans) == 1:
+        fan = usable_fans[0]
 
     return {"power": "on", "mode": mode, "fan": fan, "temperature": temp}
 

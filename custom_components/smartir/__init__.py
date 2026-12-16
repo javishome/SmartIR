@@ -50,7 +50,7 @@ SET_FEEDBACK_PAUSE_SCHEMA = vol.Schema({
     vol.Optional("entity_id"): cv.string,
     vol.Optional("controller_data"): cv.string,
     vol.Required("paused"): cv.boolean,
-    vol.Optional("timeout", default=300): vol.All(
+    vol.Optional("timeout", default=120): vol.All(
         vol.Coerce(float), vol.Range(min=5, max=1800)
     ),
 })
@@ -72,10 +72,14 @@ def _async_register_feedback_service(hass: HomeAssistant):
         if not entity_id and not controller_data:
             raise HomeAssistantError("Provide entity_id or controller_data")
 
+        paused = call.data["paused"]
         entity_ctrl = None
         if entity_id:
             entity_ctrl = hass.data.get("smartir_zs06_entities", {}).get(entity_id)
             if entity_ctrl is None:
+                if not paused:
+                    _LOGGER.debug("Ignoring idempotent unpause for inactive entity %s", entity_id)
+                    return
                 raise HomeAssistantError(f"No active SmartIR UFO-R4Z controller for {entity_id}")
 
         topic_ctrl = None
@@ -87,6 +91,9 @@ def _async_register_feedback_service(hass: HomeAssistant):
                 raise HomeAssistantError(str(err)) from err
             topic_ctrl = hass.data.get("smartir_zs06", {}).get(topic)
             if topic_ctrl is None:
+                if not paused:
+                    _LOGGER.debug("Ignoring idempotent unpause for inactive controller %s", controller_data)
+                    return
                 raise HomeAssistantError(f"No active SmartIR UFO-R4Z controller for {controller_data}")
 
         if entity_ctrl is not None and topic_ctrl is not None and entity_ctrl is not topic_ctrl:
@@ -94,7 +101,7 @@ def _async_register_feedback_service(hass: HomeAssistant):
 
         controller = entity_ctrl or topic_ctrl
         await controller.async_set_feedback_pause(
-            paused=call.data["paused"], timeout=call.data["timeout"]
+            paused=paused, timeout=call.data["timeout"]
         )
 
     hass.services.async_register(

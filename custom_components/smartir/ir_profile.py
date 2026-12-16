@@ -40,7 +40,10 @@ def _codebook_leaves(commands):
             continue
         for fan, grid in fans.items():
             if not isinstance(grid, dict):
-                yield f"{mode}/{fan}", None, grid
+                if mode == "fan_only" and isinstance(grid, str):
+                    yield f"{mode}/{fan}", {"power": "on", "mode": mode, "fan": fan, "temperature": None}, grid
+                else:
+                    yield f"{mode}/{fan}", None, grid
                 continue
             for key, value in grid.items():
                 if isinstance(value, dict):
@@ -173,8 +176,15 @@ def _overlay_references(config_dir, code, source):
         if temp is not None and (not number(temp, low, high) or (temp - low) / step % 1):
             raise ValueError("feedback overlay: invalid temperature")
         raw = signed_timings(signal(sample.get("signal"))["timings"])
-        preserve = [field for field in ("fan", "swing", "temperature") if state.get(field) is None]
-        references.append({"number": index, "state": dict(state), "timings_us": raw,
+        normalized_state = {
+            "power": state["power"],
+            "mode": state.get("mode"),
+            "fan": state.get("fan"),
+            "swing": state.get("swing"),
+            "temperature": state.get("temperature"),
+        }
+        preserve = [field for field in ("fan", "swing", "temperature") if normalized_state[field] is None]
+        references.append({"number": index, "state": normalized_state, "timings_us": raw,
                            "source": "verified", "applyable": True,
                            "preserve_fields": preserve})
         if len(references) > MAX_REFERENCES:

@@ -1483,6 +1483,663 @@ class SmartIRBundleTests(unittest.TestCase):
                     self.assertIsNone(ir_auto.decode_auto_protocol(sample, prof_1280["auto_decoder"], prof_1280), other_code)
                     self.assertIsNone(ir_auto.decode_auto_protocol(sample, auto_dec, prof_bx), other_code)
 
+    def test_codes_loader_legacy_disk_custom_detection_and_corrupt_fallback(self):
+        import base64
+
+        _install_stubs()
+        smartir = importlib.import_module("custom_components.smartir")
+        loader = importlib.import_module("custom_components.smartir.codes_loader")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+
+        def make_sec(b0, b1lo, b2hi, b3, b4, b5, b6):
+            cnt = (
+                bin(b0).count("1")
+                + bin(b1lo).count("1")
+                + bin(b2hi).count("1")
+                + sum(bin(x).count("1") for x in (b3, b4, b5, b6))
+            )
+            cks = (~cnt) & 0xFF
+            return [b0, ((cks & 0x0F) << 4) | b1lo, (b2hi << 4) | (cks >> 4), b3, b4, b5, b6]
+
+        def build_timings(sections):
+            out = [520, 18000]
+            for idx, sec in enumerate(sections):
+                if idx > 0:
+                    out.append(3000)
+                out.extend([3000, 9000])
+                for byte in sec:
+                    for bit in range(8):
+                        out.extend([500, 1500 if (byte >> bit) & 1 else 500])
+                out.append(500)
+            return out
+
+        to_b64 = lambda timings: base64.b64encode(bytes(smartir.Helper.lirc2broadlink(timings))).decode("ascii")
+        s_hdr_on = make_sec(0x02, 0x2, 0x0, 0x00, 0x00, 0x00, 0xF0)
+        s_hdr_off = make_sec(0x02, 0x2, 0x0, 0x00, 0x00, 0x00, 0xC0)
+        s_mid = make_sec(0x01, 0x2, 0x0, 0x00, 0x00, 0x00, 0x00)
+
+        # Custom 90002 learned with horizontal swing (0xB)
+        custom_90002 = {
+            "manufacturer": "Samsung",
+            "supportedModels": ["test1"],
+            "supportedController": "Broadlink",
+            "commandsEncoding": "Base64",
+            "minTemperature": 18,
+            "maxTemperature": 30,
+            "precision": 1,
+            "operationModes": ["cool"],
+            "fanModes": ["auto"],
+            "commands": {
+                "off": to_b64(build_timings([s_hdr_off, s_mid, make_sec(0x01, 0x2, 0xA, 0x71, 0x30, 0x21, 0xC0)])),
+                "cool": {
+                    "auto": {
+                        str(t): to_b64(build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xB, 0x71, (t - 16) << 4, 0x11, 0xF0)]))
+                        for t in range(18, 31)
+                    }
+                },
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_dir = Path(tmp) / "codes"
+            cdir = custom_dir / "climate"
+            cdir.mkdir(parents=True)
+
+            # 1. Exact copies of built-in Samsung files (legacy SmartIR leftover on disk)
+            for code in (1400, 1402):
+                (cdir / f"{code}.json").write_text(loader.load_codebook_text("climate", code), encoding="utf-8")
+
+            # 2. Same JSON semantics as built-in 1401, different whitespace/formatting
+            raw_1401 = json.loads(loader.load_codebook_text("climate", 1401))
+            (cdir / "1401.json").write_text(json.dumps(raw_1401, indent=2, sort_keys=True), encoding="utf-8")
+
+            # 3. Older legacy snapshot of 1101 (identical commands, older subset of supportedModels)
+            raw_1101 = json.loads(loader.load_codebook_text("climate", 1101))
+            expected_1101_models = tuple(raw_1101["supportedModels"])
+            self.assertGreater(len(expected_1101_models), 2)
+            old_1101 = dict(raw_1101)
+            old_1101["supportedModels"] = list(expected_1101_models[:2])
+            (cdir / "1101.json").write_text(json.dumps(old_1101), encoding="utf-8")
+
+            # 4. Genuinely edited built-in 1000 (modified model not in builtin)
+            edited_1000 = json.loads(loader.load_codebook_text("climate", 1000))
+            edited_1000["supportedModels"] = ["MyCustomAC-1000"]
+            (cdir / "1000.json").write_text(json.dumps(edited_1000), encoding="utf-8")
+
+            # 5. Brand-new custom code 90002 (not in codes_builtin.zip)
+            (cdir / "90002.json").write_text(json.dumps(custom_90002), encoding="utf-8")
+
+            # 6. Corrupt JSON for legacy built-in 1185 vs corrupt custom 99999
+            (cdir / "1185.json").write_text("{corrupt legacy json", encoding="utf-8")
+            (cdir / "99999.json").write_text("{corrupt custom json", encoding="utf-8")
+
+            with patch.object(loader, "CUSTOM_CODES_DIR", custom_dir):
+                by_code = {item["device_code"]: item for item in loader.list_climate_catalog()}
+                self.assertFalse(by_code[1400]["custom"])
+                self.assertFalse(by_code[1401]["custom"])
+                self.assertFalse(by_code[1402]["custom"])
+                self.assertFalse(by_code[1101]["custom"])
+                self.assertEqual(by_code[1101]["models"], expected_1101_models)
+                self.assertTrue(by_code[1000]["custom"])
+                self.assertEqual(by_code[1000]["models"], ("MyCustomAC-1000",))
+                self.assertTrue(by_code[90002]["custom"])
+                self.assertFalse(by_code[1185]["custom"])
+
+                # Corrupt legacy built-in falls back to valid zip; corrupt non-builtin stays raw
+                loaded_1185 = json.loads(loader.load_codebook_text("climate", 1185))
+                self.assertIsInstance(loaded_1185, dict)
+                with self.assertRaises(json.JSONDecodeError):
+                    json.loads(loader.load_codebook_text("climate", 99999))
+
+                # Real HC .15 matching scenario: remote pressed with vertical swing (0xA)
+                # Matches 1401 at 100% and 90002 at 99%, yet 90002 [Custom] must rank #1!
+                comp_1401 = ir_profile.compile_broadlink_codebook(1401)
+                v24 = next(
+                    r["timings_us"]
+                    for r in comp_1401["candidate_references"]
+                    if r["state"].get("mode") == "cool"
+                    and r["state"].get("temperature") == 24.0
+                    and r["state"].get("swing") == "swing"
+                )
+                v25 = next(
+                    r["timings_us"]
+                    for r in comp_1401["candidate_references"]
+                    if r["state"].get("mode") == "cool"
+                    and r["state"].get("temperature") == 25.0
+                    and r["state"].get("swing") == "swing"
+                    and r["state"].get("fan") == "low"
+                )
+                res = ir_profile.match_bundled_manufacturer("Samsung", v24, limit=5, extra_timings_us=[v25])
+                self.assertEqual(res["candidates"][0]["device_code"], 90002)
+                self.assertTrue(res["candidates"][0]["custom"])
+                for cand in res["candidates"][1:]:
+                    if cand["device_code"] in (1400, 1401, 1402):
+                        self.assertFalse(cand["custom"])
+
+    def test_climate_overlay_fan_only_and_restricted_fan_modes(self):
+        import base64
+
+        _install_stubs()
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        smartir = importlib.import_module("custom_components.smartir")
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+        loader = importlib.import_module("custom_components.smartir.codes_loader")
+
+        def make_sec(b0, b1lo, b2hi, b3, b4, b5, b6):
+            cnt = (
+                bin(b0).count("1")
+                + bin(b1lo).count("1")
+                + bin(b2hi).count("1")
+                + sum(bin(x).count("1") for x in (b3, b4, b5, b6))
+            )
+            cks = (~cnt) & 0xFF
+            return [b0, ((cks & 0x0F) << 4) | b1lo, (b2hi << 4) | (cks >> 4), b3, b4, b5, b6]
+
+        def build_timings(sections):
+            out = [520, 18000]
+            for idx, sec in enumerate(sections):
+                if idx > 0:
+                    out.append(3000)
+                out.extend([3000, 9000])
+                for byte in sec:
+                    for bit in range(8):
+                        out.extend([500, 1500 if (byte >> bit) & 1 else 500])
+                out.append(500)
+            return out
+
+        signed = lambda seq: [v if i % 2 == 0 else -v for i, v in enumerate(seq)]
+        to_b64 = lambda timings: base64.b64encode(bytes(smartir.Helper.lirc2broadlink(timings))).decode("ascii")
+        s_hdr_on = make_sec(0x02, 0x2, 0x0, 0x00, 0x00, 0x00, 0xF0)
+        s_hdr_off = make_sec(0x02, 0x2, 0x0, 0x00, 0x00, 0x00, 0xC0)
+        s_mid = make_sec(0x01, 0x2, 0x0, 0x00, 0x00, 0x00, 0x00)
+
+        fan_high_timings = build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xA, 0x71, 0x80, 0x3B, 0xF0)])
+        fan_low_timings = build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xA, 0x71, 0x80, 0x35, 0xF0)])
+        dry_24_non_auto_fan = build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xA, 0x71, 0x80, 0x2B, 0xF0)])
+        auto_25_timings = build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xA, 0x71, 0x90, 0x01, 0xF0)])
+        off_timings = build_timings([s_hdr_off, s_mid, make_sec(0x01, 0x2, 0xA, 0x71, 0x30, 0x21, 0xC0)])
+
+        profile_90002 = {
+            "manufacturer": "Samsung",
+            "supportedModels": ["test1"],
+            "supportedController": "Broadlink",
+            "commandsEncoding": "Base64",
+            "minTemperature": 18,
+            "maxTemperature": 30,
+            "precision": 1,
+            "operationModes": ["cool", "dry", "fan_only", "auto"],
+            "fanModes": ["auto", "low", "mid", "high"],
+            "commands": {
+                "off": to_b64(off_timings),
+                "cool": {
+                    fan: {
+                        str(t): to_b64(build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xB, 0x71, (t - 16) << 4, fcode, 0xF0)]))
+                        for t in range(18, 31)
+                    }
+                    for fan, fcode in (("auto", 0x11), ("low", 0x15), ("mid", 0x19), ("high", 0x1B))
+                },
+                "dry": {
+                    "auto": {
+                        str(t): to_b64(build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xA, 0x71, (t - 16) << 4, 0x21, 0xF0)]))
+                        for t in range(18, 31)
+                    }
+                },
+                "auto": {
+                    "auto": {
+                        str(t): to_b64(build_timings([s_hdr_on, make_sec(0x01, 0x2, 0xA, 0x71, (t - 16) << 4, 0x01, 0xF0)]))
+                        for t in range(18, 31)
+                    }
+                },
+                "fan_only": {
+                    "low": to_b64(fan_low_timings),
+                    "high": {str(t): to_b64(fan_high_timings) for t in range(18, 31)},
+                },
+            },
+        }
+
+        overlay_90002 = {
+            "formatVersion": 1,
+            "deviceCode": 90002,
+            "createdAt": "2026-12-16T04:23:22+00:00",
+            "samples": [
+                {"state": {"power": "off"}, "signal": {"timings": signed(off_timings), "modulation": 38000}},
+                # HC Tool omits "temperature" for fan_only samples
+                {"state": {"power": "on", "mode": "fan_only", "fan": "high"}, "signal": {"timings": signed(fan_high_timings), "modulation": 38000}},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            custom_dir = cfg / "codes"
+            (custom_dir / "climate").mkdir(parents=True)
+            (custom_dir / "climate" / "90002.json").write_text(json.dumps(profile_90002), encoding="utf-8")
+            ov_dir = cfg / "javis_ir" / "feedback" / "climate"
+            ov_dir.mkdir(parents=True)
+            (ov_dir / "90002.json").write_text(json.dumps(overlay_90002), encoding="utf-8")
+
+            with patch.object(loader, "CUSTOM_CODES_DIR", custom_dir):
+                prof = ir_profile.compile_legacy_profile(str(cfg), 90002)
+
+                async def run_scenario():
+                    hass = _FakeHass(cfg)
+                    topic = "zigbee2mqtt/0xsam90002"
+                    ent = climate_mod.SmartIRClimate(
+                        hass,
+                        {
+                            "name": "Sam90002",
+                            "device_code": 90002,
+                            "controller_data": topic,
+                            "delay": 0,
+                            "mqtt": False,
+                            "unique_id": "sam90002",
+                            "rx_profile": prof,
+                            "feedback_mode": "protocol",
+                            "tx_guard": 0.0,
+                            "stop_wait": 0.0,
+                            "rearm_delay": 0.0,
+                        },
+                        prof["data"],
+                    )
+                    await ent.async_added_to_hass()
+
+                    # Start in cool 24°C / high
+                    await ent.async_set_hvac_mode("cool")
+                    await ent.async_set_fan_mode("high")
+                    await ent.async_set_temperature(temperature=24.0)
+                    self.assertEqual((ent.hvac_mode, ent.target_temperature, ent.fan_mode), ("cool", 24.0, "high"))
+
+                    # 1. Verified overlay RX for fan_only (missing "temperature" key!) must NOT crash
+                    ts = int(time.time() * 1000) + 100
+                    for cb in tuple(mqtt_mod.subs.get(topic, ())):
+                        cb(NS(topic=topic, retain=False, payload=json.dumps({
+                            "learned_ir_timings": {"modulation": 38000, "timestamp": ts, "timings": signed(fan_high_timings)}
+                        })))
+                    self.assertEqual(ent.hvac_mode, "fan_only")
+                    self.assertEqual(ent.fan_mode, "high")
+                    self.assertIsNone(ent.target_temperature)
+                    self.assertEqual(ent.extra_state_attributes.get("last_target_temperature"), 24.0)
+
+                    # 2. Adjusting temperature while already in fan_only does not blast a redundant TX
+                    mqtt_mod.published.clear()
+                    await ent.async_set_temperature(temperature=26.0)
+                    self.assertFalse(any("ir_code_to_send" in payload for _, payload in mqtt_mod.published))
+                    self.assertIsNone(ent.target_temperature)
+
+                    # 3. Direct-string fan_only leaf ("low") works for TX without temperature dict
+                    await ent.async_set_fan_mode("low")
+                    self.assertEqual(ent.fan_mode, "low")
+                    self.assertTrue(any("ir_code_to_send" in payload for _, payload in mqtt_mod.published))
+
+                    # 4. Switching back to cool uses the preserved temperature setpoint (26.0)
+                    await ent.async_set_hvac_mode("cool")
+                    self.assertEqual((ent.hvac_mode, ent.target_temperature), ("cool", 26.0))
+                    await ent.async_set_fan_mode("high")
+
+                    # 5. Remote RX switches to dry (even with non-auto fan bit in frame):
+                    # clamps fan_mode to "auto" while keeping fan_modes list stable for HA frontend select
+                    HAError = sys.modules["homeassistant.exceptions"].HomeAssistantError
+                    expected_stable_fans = ["auto", "low", "mid", "high"]
+                    for cb in tuple(mqtt_mod.subs.get(topic, ())):
+                        cb(NS(topic=topic, retain=False, payload=json.dumps({
+                            "learned_ir_timings": {"modulation": 38000, "timestamp": ts + 100, "timings": signed(dry_24_non_auto_fan)}
+                        })))
+                    self.assertEqual(ent.hvac_mode, "dry")
+                    self.assertEqual(ent.fan_modes, expected_stable_fans)
+                    self.assertEqual(ent.fan_mode, "auto")
+                    self.assertEqual(ent.target_temperature, 24.0)
+                    # Attempting to set unsupported fan "high" in dry raises clear error & keeps "auto"
+                    with self.assertRaises(HAError):
+                        await ent.async_set_fan_mode("high")
+                    self.assertEqual(ent.fan_mode, "auto")
+
+                    # 6. Remote RX switches to auto: fan_modes remains stable and fan_mode="auto"
+                    for cb in tuple(mqtt_mod.subs.get(topic, ())):
+                        cb(NS(topic=topic, retain=False, payload=json.dumps({
+                            "learned_ir_timings": {"modulation": 38000, "timestamp": ts + 200, "timings": signed(auto_25_timings)}
+                        })))
+                    self.assertEqual(ent.hvac_mode, "auto")
+                    self.assertEqual(ent.fan_modes, expected_stable_fans)
+                    self.assertEqual(ent.fan_mode, "auto")
+                    self.assertEqual(ent.target_temperature, 25.0)
+                    with self.assertRaises(HAError):
+                        await ent.async_set_fan_mode("mid")
+                    self.assertEqual(ent.fan_mode, "auto")
+
+                    # 7. Switching dry/auto -> fan_only (high) keeps fan_modes identical (no HA select race)
+                    for cb in tuple(mqtt_mod.subs.get(topic, ())):
+                        cb(NS(topic=topic, retain=False, payload=json.dumps({
+                            "learned_ir_timings": {"modulation": 38000, "timestamp": ts + 300, "timings": signed(fan_high_timings)}
+                        })))
+                    self.assertEqual(ent.hvac_mode, "fan_only")
+                    self.assertEqual(ent.fan_modes, expected_stable_fans)
+                    self.assertEqual(ent.fan_mode, "high")
+
+                    await ent.async_will_remove_from_hass()
+
+                    # 7. Restore entity in dry with stale fan_mode="high" / fan_only with temperature=None
+                    ent_restore = climate_mod.SmartIRClimate(
+                        hass,
+                        {
+                            "name": "Sam90002Restore",
+                            "device_code": 90002,
+                            "controller_data": "zigbee2mqtt/0xsam90002r",
+                            "delay": 0,
+                            "mqtt": False,
+                            "unique_id": "sam90002r",
+                            "rx_profile": prof,
+                            "feedback_mode": "protocol",
+                            "tx_guard": 0.0,
+                            "stop_wait": 0.0,
+                            "rearm_delay": 0.0,
+                        },
+                        prof["data"],
+                    )
+                    async def _fake_last_state():
+                        return NS(
+                            state="dry",
+                            attributes={
+                                "fan_mode": "high",
+                                "temperature": None,
+                                "last_target_temperature": 25.0,
+                                "last_on_operation": "dry",
+                            },
+                        )
+                    ent_restore.async_get_last_state = _fake_last_state
+                    await ent_restore.async_added_to_hass()
+                    self.assertEqual(ent_restore.hvac_mode, "dry")
+                    self.assertEqual(ent_restore.fan_mode, "auto")
+                    self.assertEqual(ent_restore.target_temperature, 25.0)
+                    await ent_restore.async_will_remove_from_hass()
+
+                asyncio.run(run_scenario())
+
+    def test_auto_decoder_edge_cases_partial_half_degree_fahrenheit_and_off(self):
+        import base64
+        import random
+
+        _install_stubs()
+        smartir = importlib.import_module("custom_components.smartir")
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        ir_auto = importlib.import_module("custom_components.smartir.ir_auto_decoder")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+        loader = importlib.import_module("custom_components.smartir.codes_loader")
+
+        jitter = lambda seq, seed: [min(65535, max(80, t + random.Random(seed).randint(-50, 50))) for t in seq]
+
+        # 1. Parity glitch immunity (1602 Beko, 1166 Carrier, 1163 Carrier) + Fahrenheit (1163, 1524)
+        for code in (1602, 1166, 1163, 1524):
+            prof = ir_profile.compile_legacy_profile(str(ROOT), code)
+            ad = prof["auto_decoder"]
+            self.assertIsNotNone(ad, code)
+            refs = prof["candidate_references"]
+            cool_ref = next(r for r in refs if r["state"].get("mode") == "cool" and r["state"].get("temperature") is not None)
+            res = ir_auto.decode_auto_protocol(jitter(cool_ref["timings_us"], code), ad, prof)
+            self.assertIsNotNone(res, code)
+            self.assertEqual(res["state"]["mode"], "cool", code)
+            self.assertEqual(res["state"]["temperature"], cool_ref["state"]["temperature"], code)
+            off_ref = next((r for r in refs if r["state"]["power"] == "off"), None)
+            if off_ref is not None:
+                res_off = ir_auto.decode_auto_protocol(jitter(off_ref["timings_us"], code + 999), ad, prof)
+                self.assertIsNotNone(res_off, (code, "off"))
+                self.assertEqual(res_off["state"]["power"], "off", code)
+
+        # 2. Sparse codebook (1087 Hitachi) must preserve temperatures instead of erasing to None
+        prof_1087 = ir_profile.compile_legacy_profile(str(ROOT), 1087)
+        for idx, ref in enumerate(prof_1087["candidate_references"]):
+            if ref["state"]["power"] == "on" and ref["state"]["temperature"] is not None:
+                res = ir_auto.decode_auto_protocol(jitter(ref["timings_us"], 1087 + idx), prof_1087["auto_decoder"], prof_1087)
+                self.assertIsNotNone(res, ref["number"])
+                self.assertEqual(res["state"]["temperature"], ref["state"]["temperature"], ref["number"])
+
+        # 3. Two-pass purity factors 1920 (Aokesi)
+        prof_1920 = ir_profile.compile_legacy_profile(str(ROOT), 1920)
+        self.assertTrue(prof_1920["auto_decoder"]["summary"]["factored"])
+        self.assertEqual(prof_1920["auto_decoder"]["summary"]["fields"]["mode"], "factored")
+
+        # 4. Half-degree non-hardcoded codebooks (1961 AUX, 2380 BAXI) report half_degree=True
+        for code in (1961, 2380):
+            prof = ir_profile.compile_legacy_profile(str(ROOT), code)
+            self.assertTrue(prof["auto_decoder"]["summary"].get("half_degree"), code)
+            half_ref = next(
+                r for r in prof["candidate_references"]
+                if isinstance(r["state"].get("temperature"), float) and r["state"]["temperature"] % 1 == 0.5
+            )
+            res = ir_auto.decode_auto_protocol(jitter(half_ref["timings_us"], code), prof["auto_decoder"], prof)
+            self.assertIsNotNone(res, code)
+            self.assertEqual(res["state"]["temperature"], half_ref["state"]["temperature"], code)
+
+        # 5. Synthetic edge cases:
+        #    (a) Tiny partial codebook (only 3 ON frames + OFF)
+        #    (b) Same-length mode-encoded OFF (mode=7 means OFF, no dedicated power bit) from ANY temp
+        #    (c) Different-length stateful OFF without subframe_stride (turning OFF from a DIFFERENT temp)
+        def make_frame(bytes_list, *, hdr=(4400, 4400)):
+            out = list(hdr)
+            for b in bytes_list:
+                for bit in range(8):
+                    out.extend([520, 1560 if (b >> bit) & 1 else 520])
+            out.append(520)
+            return out
+
+        to_b64 = lambda timings: base64.b64encode(bytes(smartir.Helper.lirc2broadlink(timings))).decode("ascii")
+
+        def make_state_bytes(mode_n, temp, fan_n, extra=0x00):
+            b0, b1, b2 = 0xC3, 0x3C, 0x55
+            b3 = ((temp - 16) & 0x0F) << 4 | (fan_n & 0x0F)
+            b4 = ((mode_n & 0x07) << 4) | (extra & 0x0F)
+            b5 = (b0 ^ b1 ^ b2 ^ b3 ^ b4) & 0xFF
+            return [b0, b1, b2, b3, b4, b5]
+
+        # (a) Tiny partial codebook: only 3 cool temperatures + OFF
+        partial_refs = [
+            {"number": "off", "state": {"power": "off", "mode": None, "fan": None, "temperature": None},
+             "timings_us": make_frame(make_state_bytes(7, 24, 0)), "applyable": False},
+            {"number": "cool/auto/22", "state": {"power": "on", "mode": "cool", "fan": "auto", "temperature": 22.0},
+             "timings_us": make_frame(make_state_bytes(1, 22, 0)), "applyable": True},
+            {"number": "cool/auto/24", "state": {"power": "on", "mode": "cool", "fan": "auto", "temperature": 24.0},
+             "timings_us": make_frame(make_state_bytes(1, 24, 0)), "applyable": True},
+            {"number": "cool/auto/26", "state": {"power": "on", "mode": "cool", "fan": "auto", "temperature": 26.0},
+             "timings_us": make_frame(make_state_bytes(1, 26, 0)), "applyable": True},
+        ]
+        ad_partial = ir_auto.compile_auto_decoder(partial_refs)
+        self.assertIsNotNone(ad_partial)
+        self.assertEqual(ir_auto.decode_auto_protocol(jitter(partial_refs[2]["timings_us"], 11), ad_partial)["state"]["temperature"], 24.0)
+        self.assertEqual(ir_auto.decode_auto_protocol(jitter(partial_refs[0]["timings_us"], 12), ad_partial)["state"]["power"], "off")
+
+        # (b) Same-length mode-encoded OFF (mode=7, no dedicated power bit): OFF learned at 24C, pressed from 28C/high
+        mode_off_refs = [
+            {"number": "off", "state": {"power": "off", "mode": None, "fan": None, "temperature": None},
+             "timings_us": make_frame(make_state_bytes(7, 24, 0)), "applyable": False},
+        ]
+        for mname, mcode in (("cool", 1), ("heat", 2), ("dry", 4)):
+            for fname, fcode in (("auto", 0), ("low", 1), ("high", 3)):
+                for t in range(18, 29):
+                    mode_off_refs.append({
+                        "number": f"{mname}/{fname}/{t}",
+                        "state": {"power": "on", "mode": mname, "fan": fname, "temperature": float(t)},
+                        "timings_us": make_frame(make_state_bytes(mcode, t, fcode)),
+                        "applyable": True,
+                    })
+        ad_mode_off = ir_auto.compile_auto_decoder(mode_off_refs)
+        self.assertIsNotNone(ad_mode_off)
+        off_from_28_high = jitter(make_frame(make_state_bytes(7, 28, 3)), 44)
+        res_off_28 = ir_auto.decode_auto_protocol(off_from_28_high, ad_mode_off)
+        self.assertIsNotNone(res_off_28)
+        self.assertEqual(res_off_28["state"]["power"], "off")
+
+        # (c) Different-length stateful OFF without subframe_stride (4-byte OFF vs 6-byte ON):
+        # OFF learned at 24C, pressed from 28C (changes temp nibble + checksum byte)
+        def make_short_off(temp):
+            b0, b1 = 0xC3, 0x3C
+            b2 = 0xF0 | ((temp - 16) & 0x0F)
+            b3 = (b0 ^ b1 ^ b2) & 0xFF
+            return make_frame([b0, b1, b2, b3])
+
+        diff_off_refs = [
+            {"number": "off", "state": {"power": "off", "mode": None, "fan": None, "temperature": None},
+             "timings_us": make_short_off(24), "applyable": False},
+            *mode_off_refs[1:],
+        ]
+        ad_diff_off = ir_auto.compile_auto_decoder(diff_off_refs)
+        self.assertIsNotNone(ad_diff_off)
+        res_diff_off_28 = ir_auto.decode_auto_protocol(jitter(make_short_off(28), 55), ad_diff_off)
+        self.assertIsNotNone(res_diff_off_28)
+        self.assertEqual(res_diff_off_28["state"]["power"], "off")
+        # Foreign frame with same length as short OFF (wrong vendor prefix) MUST be rejected!
+        foreign_same_len = make_frame([0x12, 0x34, 0xF8, 0xDE])
+        self.assertIsNone(ir_auto.decode_auto_protocol(foreign_same_len, ad_diff_off))
+
+        # (d) Climate entity enables 0.5C step automatically when auto_decoder detects half_degree
+        half_profile = {
+            "manufacturer": "HalfBrand",
+            "supportedModels": ["HB-05"],
+            "supportedController": "Broadlink",
+            "commandsEncoding": "Base64",
+            "minTemperature": 18,
+            "maxTemperature": 22,
+            "precision": 1,  # omitted/integer precision in JSON despite 0.5C keys
+            "operationModes": ["cool"],
+            "fanModes": ["auto"],
+            "commands": {
+                "off": to_b64(make_frame([0xA1, 0x5E, 0x00, 0xFF, 0x00, 0x00])),
+                "cool": {
+                    "auto": {
+                        format(t / 2.0, "g"): to_b64(make_frame([0xA1, 0x5E, t, t ^ 0xFF, 0x11, 0xEE]))
+                        for t in range(36, 45)
+                    }
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_dir = Path(tmp) / "codes"
+            (custom_dir / "climate").mkdir(parents=True)
+            (custom_dir / "climate" / "95002.json").write_text(json.dumps(half_profile), encoding="utf-8")
+            with patch.object(loader, "CUSTOM_CODES_DIR", custom_dir):
+                prof_hb = ir_profile.compile_legacy_profile(tmp, 95002)
+                self.assertTrue(prof_hb["auto_decoder"]["summary"].get("half_degree"))
+                hass = _FakeHass(ROOT)
+                ent = climate_mod.SmartIRClimate(
+                    hass,
+                    {
+                        "name": "HalfAC",
+                        "device_code": 95002,
+                        "controller_data": "zigbee2mqtt/0xhalf",
+                        "delay": 0,
+                        "mqtt": False,
+                        "unique_id": "hb95002",
+                        "rx_profile": prof_hb,
+                        "feedback_mode": "protocol",
+                    },
+                    prof_hb["data"],
+                )
+                self.assertEqual(ent.target_temperature_step, 0.5)
+
+    def test_zs06_pause_safeguards_idempotent_unpause_and_stale_warning(self):
+        _install_stubs()
+        HAError = sys.modules["homeassistant.exceptions"].HomeAssistantError
+        smartir = importlib.import_module("custom_components.smartir")
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        zs06_mod = importlib.import_module("custom_components.smartir.zs06")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+
+        async def scenario():
+            hass = _FakeHass(ROOT)
+            await smartir.async_setup(hass, {})
+
+            # 1. Default timeout is 120s
+            validated = smartir.SET_FEEDBACK_PAUSE_SCHEMA({"controller_data": "zigbee2mqtt/0xany", "paused": True})
+            self.assertEqual(validated["timeout"], 120.0)
+
+            # 2. Idempotent unpause (paused=False) when controller does not exist succeeds without raising
+            await hass.services.async_call(
+                "smartir", "set_feedback_pause", {"controller_data": "zigbee2mqtt/0xmissing", "paused": False}
+            )
+            await hass.services.async_call(
+                "smartir", "set_feedback_pause", {"entity_id": "climate.missing", "paused": False}
+            )
+            # paused=True on missing controller still raises
+            with self.assertRaises(HAError):
+                await hass.services.async_call(
+                    "smartir", "set_feedback_pause", {"controller_data": "zigbee2mqtt/0xmissing", "paused": True}
+                )
+
+            # 3. Track pause_started_at, pause_renewals, attributes, OptionsFlow hint, and stale warning
+            prof = ir_profile.compile_legacy_profile(str(ROOT), 1000)
+            ent = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "PauseTestAC",
+                    "device_code": 1000,
+                    "controller_data": "zigbee2mqtt/0xpause_diag",
+                    "delay": 0,
+                    "mqtt": False,
+                    "unique_id": "pause_diag",
+                    "rx_profile": prof,
+                    "feedback_mode": "protocol",
+                },
+                prof["data"],
+            )
+            await ent.async_added_to_hass()
+            ctrl = ent._controller
+
+            await ctrl.async_set_feedback_pause(True, timeout=60)
+            self.assertIsNotNone(ctrl.pause_started_at)
+            self.assertEqual(ctrl.pause_renewals, 0)
+            self.assertEqual(ent.extra_state_attributes["feedback_pause_started_at"], ctrl.pause_started_at)
+            self.assertEqual(ent.extra_state_attributes["feedback_pause_renewals"], 0)
+
+            # Renewing increments pause_renewals without overwriting pause_started_at
+            orig_started = ctrl.pause_started_at
+            await ctrl.async_set_feedback_pause(True, timeout=60)
+            self.assertEqual(ctrl.pause_started_at, orig_started)
+            self.assertEqual(ctrl.pause_renewals, 1)
+
+            # Simulate pause held > PAUSE_STALE_WARN_SECONDS -> logs warning
+            ctrl._pause_started_mono -= zs06_mod.PAUSE_STALE_WARN_SECONDS + 5
+            with patch.object(zs06_mod._LOGGER, "warning") as mock_warn:
+                await ctrl.async_set_feedback_pause(True, timeout=60)
+                self.assertEqual(ctrl.pause_renewals, 2)
+                self.assertTrue(mock_warn.called)
+
+            # OptionsFlow pause_status mentions renewal count
+            entry = NS(
+                entry_id="entry_pdiag",
+                unique_id="zigbee2mqtt/0xpause_diag",
+                data={
+                    "kind": "climate",
+                    "name": "PauseTestAC",
+                    "device_code": 1000,
+                    "controller_data": "zigbee2mqtt/0xpause_diag",
+                    "feedback_mode": "protocol",
+                },
+                options={},
+            )
+            hass._entries.append(entry)
+            flow = cf.SmartIRConfigFlow.async_get_options_flow(entry)
+            flow.hass = hass
+            flow.handler = entry.entry_id
+            form = await flow.async_step_init()
+            self.assertIn("renewed 2", form["description_placeholders"]["pause_status"])
+
+            # Resume clears pause diagnostics
+            await ctrl.async_set_feedback_pause(False)
+            self.assertIsNone(ctrl.pause_started_at)
+            self.assertEqual(ctrl.pause_renewals, 0)
+            self.assertIsNone(ent.extra_state_attributes["feedback_pause_started_at"])
+            self.assertEqual(ent.extra_state_attributes["feedback_pause_renewals"], 0)
+            await ent.async_will_remove_from_hass()
+
+        asyncio.run(scenario())
+
+        # Offline auto-decoder diagnostic CLI helper
+        import diagnose_auto_decoder
+
+        report_1602 = diagnose_auto_decoder.diagnose_codebook(device_code=1602, jitter_us=50)
+        self.assertEqual(report_1602["active_decoder"], "auto_inferred")
+        self.assertTrue(report_1602["auto_decoder_summary"]["factored"])
+        self.assertEqual(report_1602["auto_roundtrip"]["accuracy"], 1.0)
+
 
 class _FakeRespUpdate:
     def __init__(self, payload):

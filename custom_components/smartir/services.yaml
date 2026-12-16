@@ -32,10 +32,10 @@ set_feedback_pause:
         boolean:
     timeout:
       name: Safety timeout (seconds)
-      description: Automatic safety resume timeout (5–1800 seconds) when paused is true.
+      description: Automatic safety resume timeout (5–1800 seconds) when paused is true. Use short UI-driven heartbeat leases (60–90s) and always send paused=false when leaving learning.
       required: false
-      default: 300
-      example: 300
+      default: 120
+      example: 90
       selector:
         number:
           min: 5

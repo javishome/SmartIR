@@ -449,10 +449,18 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
         pause_status = ""
         if is_paused:
             until = getattr(active_ctrl, "pause_until", None)
-            pause_status = (
-                f"IR controller is currently paused for external learning (auto-resumes at {until})."
-                if until else "IR controller is currently paused for external learning."
-            )
+            started = getattr(active_ctrl, "pause_started_at", None)
+            renewals = getattr(active_ctrl, "pause_renewals", 0)
+            if renewals > 0:
+                pause_status = (
+                    f"IR controller is currently paused for external learning since {started or 'unknown'} "
+                    f"(renewed {renewals} times; auto-resumes at {until or 'unknown'}). "
+                    "If pause keeps returning, check or restart your external IR learning tool."
+                )
+            elif until:
+                pause_status = f"IR controller is currently paused for external learning (auto-resumes at {until})."
+            else:
+                pause_status = "IR controller is currently paused for external learning."
         return self.async_show_form(
             step_id="init",
             errors=errors,

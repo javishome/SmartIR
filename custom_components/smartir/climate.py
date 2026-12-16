@@ -216,9 +216,36 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._swing_modes = device_data.get('swingModes')
         self._commands = device_data['commands']
 
+        self._rx_fan_modes = None
+        self._rx_swing_modes = None
+        if self._rx_profile:
+            all_fans = []
+            seen_fans = set()
+            all_swings = []
+            seen_swings = set()
+            for mode_name in valid_hvac_modes:
+                for fan_name in self._fans_for(mode_name):
+                    if fan_name not in seen_fans:
+                        seen_fans.add(fan_name)
+                        all_fans.append(fan_name)
+                    for swing_name in self._swing_modes_for(mode_name, fan_name):
+                        if swing_name not in seen_swings:
+                            seen_swings.add(swing_name)
+                            all_swings.append(swing_name)
+            self._rx_fan_modes = (
+                [f for f in self._fan_modes if f in seen_fans]
+                + [f for f in all_fans if f not in self._fan_modes]
+            ) or list(self._fan_modes)
+            if self._swing_modes:
+                self._rx_swing_modes = [s for s in self._swing_modes if s in seen_swings] + [
+                    s for s in all_swings if s not in self._swing_modes
+                ]
+            else:
+                self._rx_swing_modes = all_swings
+
         self._target_temperature = self._min_temperature
         self._hvac_mode = HVACMode.OFF
-        self._current_fan_mode = self._fan_modes[0]
+        self._current_fan_mode = (self._rx_fan_modes or self._fan_modes)[0]
         self._current_swing_mode = None
         self._last_on_operation = None
 
@@ -340,12 +367,27 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             if last_state.state in self._operation_modes:
                 self._hvac_mode = last_state.state
             self._state_source = 'restored'
-            self._current_fan_mode = last_state.attributes.get('fan_mode', self._current_fan_mode)
+            restored_fan = last_state.attributes.get('fan_mode')
+            if restored_fan is not None:
+                self._current_fan_mode = restored_fan
             self._current_swing_mode = last_state.attributes.get('swing_mode')
-            self._target_temperature = last_state.attributes.get('temperature', self._target_temperature)
+            restored_temp = last_state.attributes.get('temperature')
+            if restored_temp is None:
+                restored_temp = last_state.attributes.get('last_target_temperature')
+            if restored_temp is not None:
+                self._target_temperature = restored_temp
 
             if 'last_on_operation' in last_state.attributes:
                 self._last_on_operation = last_state.attributes['last_on_operation']
+
+        if self._rx_profile:
+            active_mode = (
+                self._hvac_mode if self._hvac_mode != HVACMode.OFF
+                else self._last_on_operation or (self._operation_modes[1] if len(self._operation_modes) > 1 else None)
+            )
+            valid_fans = self._fans_for(active_mode) if active_mode else self.fan_modes
+            if valid_fans and self._current_fan_mode not in valid_fans:
+                self._current_fan_mode = valid_fans[0]
 
         if self._temperature_sensor:
             self.async_on_remove(async_track_state_change_event(self.hass, self._temperature_sensor,
@@ -380,16 +422,31 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @callback
     def _apply_remote_state(self, state, received_at, source="verified", meta=None):
         """Apply inferred state directly. Never route RX through a TX setter."""
-        if state["power"] == "off":
+        if state.get("power") == "off":
             self._hvac_mode = HVACMode.OFF
         else:
-            self._hvac_mode = state["mode"]
-            self._last_on_operation = state["mode"]
+            mode = state.get("mode")
+            if mode is not None:
+                self._hvac_mode = mode
+                self._last_on_operation = mode
+            fans = self._fans_for(self._hvac_mode) if self._rx_profile and self._hvac_mode != HVACMode.OFF else None
             if state.get("fan") is not None:
-                self._current_fan_mode = state["fan"]
+                if fans is None or not fans or state["fan"] in fans:
+                    self._current_fan_mode = state["fan"]
+                else:
+                    self._current_fan_mode = fans[0]
+            elif fans and self._current_fan_mode not in fans:
+                self._current_fan_mode = fans[0]
+            swings = (
+                self._swing_modes_for(self._hvac_mode, self._current_fan_mode)
+                if self._rx_profile and self._hvac_mode != HVACMode.OFF else None
+            )
             if state.get("swing") is not None:
-                self._current_swing_mode = state["swing"]
-            if state["temperature"] is not None:
+                if swings is None or state["swing"] in swings:
+                    self._current_swing_mode = state["swing"]
+            elif swings is not None and self._current_swing_mode not in swings:
+                self._current_swing_mode = swings[0] if swings else None
+            if state.get("temperature") is not None:
                 self._target_temperature = state["temperature"]
         self._state_source = "remote_rx"
         self._last_rx = received_at
@@ -430,6 +487,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     def _swing_modes_for(self, mode, fan):
         branch = self._commands.get(mode, {}).get(fan, {})
+        if not isinstance(branch, dict):
+            return []
         return list(branch) if branch and all(isinstance(value, dict) for value in branch.values()) else []
 
     def _fans_for(self, mode):
@@ -470,6 +529,16 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         branch = self._commands[mode][fan]
         if self._legacy_profile and self._swing_modes_for(mode, fan):
             branch = branch[swing]
+        if mode == HVACMode.FAN_ONLY:
+            if isinstance(branch, str):
+                return temperature, branch
+            if isinstance(branch, dict):
+                key = format(temperature, "g")
+                if key in branch:
+                    return temperature, branch[key]
+                first_cmd = next((val for val in branch.values() if isinstance(val, str)), None)
+                if first_cmd is not None:
+                    return temperature, first_cmd
         resolved_temp, key = self._resolve_tx_temperature(branch, temperature)
         return resolved_temp, branch[key]
 
@@ -490,7 +559,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         state = ({"power": "off", "mode": None, "fan": None, "temperature": None}
                  if mode == HVACMode.OFF else
                  {"power": "on", "mode": mode, "fan": fan, "swing": swing,
-                  "temperature": tx_temp})
+                  "temperature": None if mode == HVACMode.FAN_ONLY else tx_temp})
         last_rx = self._last_rx
         await self._controller.send({"tx": command} if self._legacy_profile else command, state=state)
         if self._last_rx != last_rx:
@@ -543,6 +612,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     @property
     def target_temperature(self):
         """Return the temperature we try to reach."""
+        if self._rx_profile and self._hvac_mode == HVACMode.FAN_ONLY:
+            return None
         return self._target_temperature
 
     @property
@@ -551,7 +622,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         if self._precision == PRECISION_HALVES:
             return PRECISION_HALVES
         if (self._legacy_profile and self._feedback_mode == "protocol"
-                and (self._rx_profile.get("protocols", frozenset()) & HALF_DEGREE_PROTOCOLS)):
+                and ((self._rx_profile.get("protocols", frozenset()) & HALF_DEGREE_PROTOCOLS)
+                     or (self._rx_profile.get("auto_decoder") or {}).get("summary", {}).get("half_degree"))):
             return PRECISION_HALVES
         if isinstance(self._target_temperature, (int, float)) and self._target_temperature % 1 != 0:
             return PRECISION_HALVES
@@ -574,11 +646,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     @property
     def fan_modes(self):
-        """Return the list of available fan modes."""
+        """Return a stable list of available fan modes across supported HVAC modes."""
         if self._rx_profile:
-            mode = (self._hvac_mode if self._hvac_mode != HVACMode.OFF else
-                    self._last_on_operation or self._operation_modes[1])
-            return self._fans_for(mode)
+            return self._rx_fan_modes
         return self._fan_modes
 
     @property
@@ -588,11 +658,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     @property
     def swing_modes(self):
-        """Return the swing modes currently supported for this device."""
+        """Return a stable list of available swing modes across supported HVAC modes."""
         if self._rx_profile:
-            mode = (self._hvac_mode if self._hvac_mode != HVACMode.OFF else
-                    self._last_on_operation or self._operation_modes[1])
-            return self._swing_modes_for(mode, self._current_fan_mode)
+            return self._rx_swing_modes
         return self._swing_modes
 
     @property
@@ -631,7 +699,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 **({'smartir_auto_decoder': self._rx_profile['auto_decoder'].get('summary')}
                    if self._rx_profile.get('auto_decoder') else {}),
                 'feedback_paused': bool(self._controller and getattr(self._controller, 'feedback_paused', False)),
-                'feedback_pause_until': getattr(self._controller, 'pause_until', None)}
+                'feedback_pause_until': getattr(self._controller, 'pause_until', None),
+                'feedback_pause_started_at': getattr(self._controller, 'pause_started_at', None),
+                'feedback_pause_renewals': getattr(self._controller, 'pause_renewals', 0)}
                if self._rx_profile else {}),
             **({'smartir_1692_probe': self._last_1692_probe,
                 'smartir_1692_invalid_codes': len(self._rx_profile['probe_invalid'])}
@@ -640,6 +710,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 'smartir_feedback_invalid_commands': len(self._rx_profile.get('candidate_invalid', self._rx_profile.get('probe_invalid', ()))),
                 'smartir_feedback_verified_states': len(self._rx_profile['references'])}
                if self._rx_profile and self._last_feedback else {}),
+            **({'last_target_temperature': self._target_temperature}
+               if self._rx_profile and self._hvac_mode == HVACMode.FAN_ONLY else {}),
             'last_on_operation': self._last_on_operation,
             'device_code': self._device_code,
             'manufacturer': self._manufacturer,
@@ -664,11 +736,22 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 branch = self._commands.get(last_mode, {}).get(fan, {})
                 if self._legacy_profile and self._swing_modes_for(last_mode, fan):
                     branch = branch.get(self._valid_swing(last_mode, fan, self._current_swing_mode), {})
-                try:
-                    resolved_temp, _ = self._resolve_tx_temperature(branch, temperature)
-                except KeyError as err:
-                    raise HomeAssistantError("Unsupported setpoint") from err
+                if last_mode == HVACMode.FAN_ONLY or not isinstance(branch, dict):
+                    if not self._min_temperature <= temperature <= self._max_temperature:
+                        raise HomeAssistantError("Unsupported setpoint")
+                    resolved_temp = temperature
+                else:
+                    try:
+                        resolved_temp, _ = self._resolve_tx_temperature(branch, temperature)
+                    except KeyError as err:
+                        raise HomeAssistantError("Unsupported setpoint") from err
                 self._target_temperature = resolved_temp
+                self.async_write_ha_state()
+                return
+            if mode == HVACMode.FAN_ONLY and self._hvac_mode == HVACMode.FAN_ONLY:
+                if not self._min_temperature <= temperature <= self._max_temperature:
+                    raise HomeAssistantError("Unsupported setpoint")
+                self._target_temperature = temperature
                 self.async_write_ha_state()
                 return
             fans = self._fans_for(mode)
@@ -745,6 +828,15 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 self._current_swing_mode = self._valid_swing(self._last_on_operation, fan_mode, self._current_swing_mode)
                 self.async_write_ha_state()
             else:
+                mode_fans = self._fans_for(self._hvac_mode)
+                if fan_mode not in mode_fans:
+                    if mode_fans and self._current_fan_mode not in mode_fans:
+                        self._current_fan_mode = mode_fans[0]
+                        self.async_write_ha_state()
+                    allowed = ", ".join(mode_fans) if mode_fans else "none"
+                    raise HomeAssistantError(
+                        f"Fan mode '{fan_mode}' is not supported in {self._hvac_mode} mode (supported: {allowed})"
+                    )
                 await self._send_v2_state(self._hvac_mode, self._target_temperature, fan_mode, self._current_swing_mode)
             return
         self._current_fan_mode = fan_mode
@@ -770,6 +862,12 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 self._current_swing_mode = swing_mode
                 self.async_write_ha_state()
             else:
+                mode_swings = self._swing_modes_for(self._hvac_mode, self._current_fan_mode)
+                if swing_mode not in mode_swings:
+                    allowed = ", ".join(mode_swings) if mode_swings else "none"
+                    raise HomeAssistantError(
+                        f"Swing mode '{swing_mode}' is not supported in {self._hvac_mode}/{self._current_fan_mode} (supported: {allowed})"
+                    )
                 await self._send_v2_state(self._hvac_mode, self._target_temperature,
                                           self._current_fan_mode, swing_mode)
             return

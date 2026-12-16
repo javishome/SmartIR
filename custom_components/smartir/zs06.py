@@ -17,6 +17,7 @@ from .ir_matcher import match
 from .ir_profile import MAX_BYTES, broadlink_tx, signal, signed_timings
 
 _LOGGER = logging.getLogger(__name__)
+PAUSE_STALE_WARN_SECONDS = 900.0
 
 
 def _same_tx_state(rx_state, tx_state):
@@ -90,6 +91,9 @@ class ZS06Controller(AbstractController):
         self.feedback_paused = False
         self.pause_timer = None
         self.pause_until = None
+        self.pause_started_at = None
+        self._pause_started_mono = None
+        self.pause_renewals = 0
         self._pause_deadline = None
         self.reset_learning_on_start = False
         self.state_changed = None
@@ -351,7 +355,7 @@ class ZS06Controller(AbstractController):
             raise ValueError("capture timeout: expected 0..300 seconds")
         return await self._transaction(timeout=timeout)
 
-    async def async_set_feedback_pause(self, paused: bool, timeout: float = 300.0):
+    async def async_set_feedback_pause(self, paused: bool, timeout: float = 120.0):
         """Pause or resume continuous UFO-R4Z feedback for external HC Tool IR learning."""
         if not isinstance(paused, bool):
             raise ValueError("paused: expected bool")
@@ -382,20 +386,51 @@ class ZS06Controller(AbstractController):
                             self._schedule_arm(0)
                         self._notify_state_changed()
                         raise
+                now_mono = time.monotonic()
+                now_wall = time.time()
+                if not already_paused:
+                    self._pause_started_mono = now_mono
+                    self.pause_started_at = datetime.fromtimestamp(now_wall, timezone.utc).isoformat()
+                    self.pause_renewals = 0
+                    _LOGGER.info("ZS06 feedback paused for %s (timeout=%ss)", self.topic, round(timeout))
+                else:
+                    self.pause_renewals += 1
+                    elapsed = (now_mono - self._pause_started_mono) if self._pause_started_mono is not None else 0.0
+                    if elapsed >= PAUSE_STALE_WARN_SECONDS:
+                        _LOGGER.warning(
+                            "ZS06 feedback pause for %s has been renewed %d times over %.0fs "
+                            "(check whether an external learning tool such as HC Tool has a stuck pause loop)",
+                            self.topic,
+                            self.pause_renewals,
+                            elapsed,
+                        )
+                    else:
+                        _LOGGER.debug(
+                            "ZS06 feedback pause lease renewed for %s (timeout=%ss, renewals=%d)",
+                            self.topic,
+                            round(timeout),
+                            self.pause_renewals,
+                        )
                 self.pause_timer = asyncio.get_running_loop().call_later(timeout, self._pause_timeout_due)
-                self._pause_deadline = time.monotonic() + timeout
-                self.pause_until = datetime.fromtimestamp(time.time() + timeout, timezone.utc).isoformat()
+                self._pause_deadline = now_mono + timeout
+                self.pause_until = datetime.fromtimestamp(now_wall + timeout, timezone.utc).isoformat()
                 self.stats["pause_enabled"] += 1
                 self._notify_state_changed()
             return
 
         async with self.lock:
+            was_paused = self.feedback_paused
             self._cancel_pause_timer()
             self._pause_deadline = None
             self.pause_until = None
+            self.pause_started_at = None
+            self._pause_started_mono = None
+            self.pause_renewals = 0
             self.feedback_paused = False
             self.started = time.time()  # ignore frames captured during external learning
             self.stats["pause_resumed"] += 1
+            if was_paused:
+                _LOGGER.info("ZS06 feedback resumed for %s", self.topic)
             if self.connected and not self.feedback and not self.busy:
                 try:
                     await self._publish({"learn_ir_code": "OFF"})
@@ -475,6 +510,9 @@ class ZS06Controller(AbstractController):
         self.feedback_paused = False
         self._pause_deadline = None
         self.pause_until = None
+        self.pause_started_at = None
+        self._pause_started_mono = None
+        self.pause_renewals = 0
         self._cancel_timer()
         self._cancel_pause_timer()
         for unsubscribe in self.unsubscribers:

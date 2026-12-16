@@ -44,11 +44,14 @@ def _kmeans2(vals: list[int]) -> tuple[float, float, float] | None:
     lo, hi = min(vals), max(vals)
     if hi < lo * 1.48 or hi - lo < 240:
         return None
+    min_cluster = 1 if len(vals) <= 4 else max(2, int(len(vals) * 0.02))
     c1, c2 = float(lo), float(hi)
+    g1: list[int] = []
+    g2: list[int] = []
     for _ in range(12):
         g1 = [v for v in vals if abs(v - c1) <= abs(v - c2)]
         g2 = [v for v in vals if abs(v - c1) > abs(v - c2)]
-        if not g1 or not g2:
+        if len(g1) < min_cluster or len(g2) < min_cluster:
             return None
         nc1, nc2 = sum(g1) / len(g1), sum(g2) / len(g2)
         if abs(nc1 - c1) < 1.0 and abs(nc2 - c2) < 1.0:
@@ -78,6 +81,7 @@ def _discover_field(
     field_name: str,
     subset_filter=None,
     min_purity: float = 0.95,
+    max_bits: int | None = None,
 ) -> tuple:
     """Find minimal bitset and lookup table encoding one AC state field."""
     rows = [
@@ -127,7 +131,7 @@ def _discover_field(
         _, picked, new_acc = best_choice
         chosen.append(picked[0])
         remaining.remove(picked)
-        if new_acc >= full_acc - 1e-6:
+        if new_acc >= full_acc - 1e-6 or (max_bits is not None and len(chosen) >= max_bits):
             break
 
     for k in list(chosen):
@@ -135,6 +139,9 @@ def _discover_field(
             trial = [x for x in chosen if x != k]
             if _eval_subset(rows, trial) >= _eval_subset(rows, chosen) - 1e-6:
                 chosen = trial
+
+    if max_bits is not None and len(chosen) > max_bits:
+        return ("unfactored", None, (), {})
 
     bit_idxs = tuple(sorted(chosen))
     counts_by_key: dict[tuple[int, ...], Counter] = defaultdict(Counter)
@@ -154,7 +161,7 @@ def _discover_field(
 
 def _compile_length_model(dom_on: list[tuple[dict, list[int]]], off_refs: list[tuple[dict, list[int]]]) -> dict | None:
     dom_len = len(dom_on[0][1])
-    if len(dom_on) < 4:
+    if len(dom_on) < 2:
         return None
 
     var_positions: dict[int, tuple[float, float, float]] = {}
@@ -167,7 +174,18 @@ def _compile_length_model(dom_on: list[tuple[dict, list[int]]], off_refs: list[t
         else:
             const_medians[idx] = statistics.median(col)
 
-    if len(var_positions) < 2:
+    even_vars = [idx for idx in var_positions if idx % 2 == 0]
+    odd_vars = [idx for idx in var_positions if idx % 2 == 1]
+    if len(odd_vars) >= 4 and 0 < len(even_vars) <= max(2, len(odd_vars) // 6):
+        for idx in even_vars:
+            var_positions.pop(idx)
+            const_medians[idx] = statistics.median(core[idx] for _, core in dom_on)
+    elif len(even_vars) >= 4 and 0 < len(odd_vars) <= max(2, len(even_vars) // 6):
+        for idx in odd_vars:
+            var_positions.pop(idx)
+            const_medians[idx] = statistics.median(core[idx] for _, core in dom_on)
+
+    if len(var_positions) < 1:
         return None
 
     parity_centers: dict[int, tuple[float, float, float]] = {}
@@ -234,18 +252,41 @@ def _compile_length_model(dom_on: list[tuple[dict, list[int]]], off_refs: list[t
     temp_active_families = {fam for fam, vecs in by_family.items() if len(vecs) >= 2}
     temp_active_modes = frozenset(fam[0] for fam in temp_active_families)
 
-    temp_info = _discover_field(
-        on_vecs,
-        var_indices,
-        "temperature",
-        lambda s: (s.get("mode"), s.get("fan"), s.get("swing")) in temp_active_families,
-    )
+    distinct_temps = {
+        ref["state"]["temperature"]
+        for ref, _ in on_vecs
+        if ref["state"].get("temperature") is not None
+    }
+    half_degree = any(isinstance(t, (int, float)) and float(t) % 1 != 0 for t in distinct_temps)
+
+    if not temp_active_families and len(distinct_temps) >= 2:
+        temp_info = ("unfactored", None, (), {})
+    else:
+        temp_filter = lambda s: (s.get("mode"), s.get("fan"), s.get("swing")) in temp_active_families
+        temp_info = _discover_field(on_vecs, var_indices, "temperature", temp_filter)
+        if temp_info[0] == "unfactored" and len(on_vecs) >= 8:
+            temp_retry = _discover_field(
+                on_vecs, var_indices, "temperature", temp_filter, min_purity=0.85, max_bits=6
+            )
+            if temp_retry[0] == "factored":
+                temp_info = temp_retry
+
     mode_info = _discover_field(on_vecs, var_indices, "mode")
+    if mode_info[0] == "unfactored" and len(on_vecs) >= 8:
+        mode_retry = _discover_field(on_vecs, var_indices, "mode", min_purity=0.85, max_bits=4)
+        if mode_retry[0] == "factored":
+            mode_info = mode_retry
+
     fan_info = _discover_field(on_vecs, var_indices, "fan")
     if fan_info[0] == "unfactored" and temp_active_modes:
         fan_sub = _discover_field(on_vecs, var_indices, "fan", lambda s: s.get("mode") in temp_active_modes)
         if fan_sub[0] == "factored":
             fan_info = fan_sub
+    if fan_info[0] == "unfactored" and len(on_vecs) >= 8:
+        fan_retry = _discover_field(on_vecs, var_indices, "fan", min_purity=0.85, max_bits=4)
+        if fan_retry[0] == "factored":
+            fan_info = fan_retry
+
     swing_info = _discover_field(on_vecs, var_indices, "swing")
 
     vec_to_states: dict[tuple[int, ...], list[dict]] = defaultdict(list)
@@ -287,7 +328,12 @@ def _compile_length_model(dom_on: list[tuple[dict, list[int]]], off_refs: list[t
                 on_set = {vec[k] for _, vec in on_vecs}
                 if off_var[k] not in on_set:
                     power_diffs.append((var_indices[k], off_var[k], var_thresholds[k]))
-            same_len_off = {"power_diffs": tuple(power_diffs), "off_var": off_var}
+            off_mode_key = None
+            if not power_diffs and mode_info[0] == "factored":
+                cand_mkey = tuple(off_var[k] for k in mode_info[2])
+                if cand_mkey not in mode_info[3]:
+                    off_mode_key = (mode_info[2], cand_mkey)
+            same_len_off = {"power_diffs": tuple(power_diffs), "off_var": off_var, "off_mode_key": off_mode_key}
             break
     if subframe_stride:
         prefix_diffs = []
@@ -301,7 +347,11 @@ def _compile_length_model(dom_on: list[tuple[dict, list[int]]], off_refs: list[t
                 break
         off_prefix_diffs = tuple(prefix_diffs)
 
-    factored_ready = temp_info[0] in ("factored", "constant") and mode_info[0] in ("factored", "constant")
+    factored_ready = (
+        len(dom_on) >= 4
+        and temp_info[0] in ("factored", "constant")
+        and mode_info[0] in ("factored", "constant")
+    )
     return {
         "dom_len": dom_len,
         "n_samples": len(dom_on),
@@ -315,6 +365,7 @@ def _compile_length_model(dom_on: list[tuple[dict, list[int]]], off_refs: list[t
         "fan": fan_info,
         "swing": swing_info,
         "temp_active_modes": temp_active_modes,
+        "half_degree": half_degree,
         "factored_ready": factored_ready,
         "exact_table": exact_table,
         "same_len_off": same_len_off,
@@ -335,12 +386,12 @@ def compile_auto_decoder(candidate_references: list[dict]) -> dict | None:
             on_by_len[len(core)].append((ref, core))
 
     total_on = sum(len(v) for v in on_by_len.values())
-    if total_on < 4:
+    if total_on < 2:
         return None
 
     models_by_len = {}
     for length, items in sorted(on_by_len.items(), key=lambda kv: -len(kv[1])):
-        if len(items) >= 4 and len(items) / total_on >= 0.15:
+        if len(items) >= 2 and len(items) / total_on >= 0.15:
             model = _compile_length_model(items, off_refs)
             if model is not None:
                 models_by_len[length] = model
@@ -352,6 +403,7 @@ def compile_auto_decoder(candidate_references: list[dict]) -> dict | None:
     summary = {
         "lengths": sorted(models_by_len),
         "factored": any(m["factored_ready"] for m in models_by_len.values()),
+        "half_degree": any(m["half_degree"] for m in models_by_len.values()),
         "fields": {
             "temperature": primary["temp"][0],
             "mode": primary["mode"][0],
@@ -395,6 +447,10 @@ def _decode_against_model(m: dict, seq: list[int]) -> tuple[dict, str] | None:
     if same_off is not None:
         if same_off["power_diffs"]:
             if all((1 if seq[idx] > thr else 0) == exp for idx, exp, thr in same_off["power_diffs"]):
+                return {"power": "off", "mode": None, "fan": None, "temperature": None}, "auto_off"
+        elif same_off.get("off_mode_key") is not None:
+            mbidxs, mkey = same_off["off_mode_key"]
+            if tuple(var_bits[k] for k in mbidxs) == mkey:
                 return {"power": "off", "mode": None, "fan": None, "temperature": None}, "auto_off"
         elif var_bits == same_off["off_var"]:
             return {"power": "off", "mode": None, "fan": None, "temperature": None}, "auto_off"
@@ -464,11 +520,11 @@ def _align_state_to_profile(state: dict, profile: dict) -> dict | None:
         return None
 
     raw_temp = state.get("temperature")
-    if mode == "fan_only" or raw_temp is None or not 10.0 <= raw_temp <= 40.0:
+    low = float(data.get("minTemperature", 16.0))
+    high = float(data.get("maxTemperature", 30.0))
+    if mode == "fan_only" or raw_temp is None or not (min(10.0, low - 2.0) <= raw_temp <= max(40.0, high + 2.0)):
         temp = None
     else:
-        low = float(data.get("minTemperature", 16.0))
-        high = float(data.get("maxTemperature", 30.0))
         temp = min(high, max(low, float(raw_temp)))
 
     commands_mode = data.get("commands", {}).get(mode, {})
@@ -482,7 +538,7 @@ def _align_state_to_profile(state: dict, profile: dict) -> dict | None:
     else:
         usable_fans = list(commands_mode)
     raw_fan = state.get("fan")
-    fan = raw_fan if raw_fan in usable_fans else None
+    fan = raw_fan if raw_fan in usable_fans else (usable_fans[0] if len(usable_fans) == 1 else None)
 
     aligned = {"power": "on", "mode": mode, "fan": fan, "temperature": temp}
     raw_swing = state.get("swing")
@@ -491,6 +547,46 @@ def _align_state_to_profile(state: dict, profile: dict) -> dict | None:
         if isinstance(branch, dict) and raw_swing in branch and isinstance(branch[raw_swing], dict):
             aligned["swing"] = raw_swing
     return aligned
+
+
+def _match_diff_len_off(core: list[int], off_ref: list[int]) -> bool:
+    """Match a different-length OFF frame strictly first, then by header/prefix/mark consistency."""
+    off_len = len(off_ref)
+    if len(core) != off_len or off_len < 3:
+        return False
+    strict_fails = sum(1 for a, b in zip(core, off_ref) if abs(a - b) > 120.0 + 0.20 * min(a, b))
+    if strict_fails <= max(1, min(3, off_len // 120)):
+        return True
+    if off_len < 50:
+        return False
+    # Header + leading vendor prefix must match, marks stay consistent, and only bounded state spaces may flip.
+    if (abs(core[0] - off_ref[0]) > max(200.0, 0.25 * min(core[0], off_ref[0]))
+            or abs(core[1] - off_ref[1]) > max(200.0, 0.25 * min(core[1], off_ref[1]))):
+        return False
+    pfx_end = min(34, off_len)
+    pfx_fails = sum(
+        1 for i in range(2, pfx_end)
+        if abs(core[i] - off_ref[i]) > 120.0 + 0.20 * min(core[i], off_ref[i])
+    )
+    if pfx_fails > 1:
+        return False
+    mark_fails = sum(
+        1 for i in range(2, off_len, 2)
+        if abs(core[i] - off_ref[i]) > 120.0 + 0.20 * min(core[i], off_ref[i])
+    )
+    if mark_fails > max(1, off_len // 80):
+        return False
+    data_spaces = off_ref[3::2]
+    lo_sp = min(data_spaces) * 0.70 - 120.0
+    hi_sp = max(data_spaces) * 1.30 + 120.0
+    space_fails = 0
+    for i in range(3, off_len, 2):
+        a, b = core[i], off_ref[i]
+        if abs(a - b) > 120.0 + 0.20 * min(a, b):
+            if not (lo_sp <= a <= hi_sp):
+                return False
+            space_fails += 1
+    return space_fails <= max(4, int((off_len // 2) * 0.20))
 
 
 def decode_auto_protocol(timings: list, auto_decoder: dict, profile: dict | None = None) -> dict | None:
@@ -534,11 +630,9 @@ def decode_auto_protocol(timings: list, auto_decoder: dict, profile: dict | None
 
     if decoded is None:
         for off_len, off_ref in auto_decoder.get("diff_len_offs", ()):
-            if n == off_len:
-                fails = sum(1 for a, b in zip(core, off_ref) if abs(a - b) > 120.0 + 0.20 * min(a, b))
-                if fails <= max(1, min(3, off_len // 120)):
-                    decoded = ({"power": "off", "mode": None, "fan": None, "temperature": None}, "auto_off")
-                    break
+            if n == off_len and _match_diff_len_off(core, off_ref):
+                decoded = ({"power": "off", "mode": None, "fan": None, "temperature": None}, "auto_off")
+                break
 
     if decoded is None:
         return None
