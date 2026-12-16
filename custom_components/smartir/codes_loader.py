@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
+import threading
 import zipfile
 import zlib
 
@@ -13,9 +15,75 @@ _LOGGER = logging.getLogger(__name__)
 VALID_PLATFORMS = frozenset({"climate", "fan", "light", "media_player"})
 BUILTIN_ZIP_PATH = Path(__file__).parent / "codes_builtin.zip"
 CUSTOM_CODES_DIR = Path(__file__).parent / "codes"
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[tuple, tuple[dict, ...]] = {}
+_MAX_CATALOG_CACHE = 8
 
 
-def _read_zip_member_text(zip_path: Path, member: str) -> str | None:
+def _file_stat_sig(path: Path) -> tuple[str, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _dir_json_sig(climate_dir: Path) -> tuple[tuple[str, int, int, int], ...]:
+    try:
+        entries = list(os.scandir(climate_dir))
+    except OSError:
+        return ()
+    sig = []
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            st = entry.stat()
+        except OSError:
+            continue
+        sig.append((entry.name, st.st_ino, st.st_mtime_ns, st.st_size))
+    sig.sort()
+    return tuple(sig)
+
+
+def clear_catalog_cache() -> None:
+    """Clear the cached climate catalog entries."""
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE.clear()
+
+
+def codebook_cache_signature(
+    platform: str,
+    device_code: int | str,
+    *,
+    custom_dir: Path | None = None,
+    builtin_zip: Path | None = None,
+) -> tuple:
+    """Return a stat-based cache key for one codebook across disk custom dir and builtin zip."""
+    code_str = _validate_lookup(platform, device_code)
+    disk_path = (custom_dir or CUSTOM_CODES_DIR) / platform / f"{code_str}.json"
+    zip_path = builtin_zip or BUILTIN_ZIP_PATH
+    disk_sig = _file_stat_sig(disk_path)
+    zip_sig = _file_stat_sig(zip_path)
+    if disk_sig is not None:
+        return ("disk", disk_sig, zip_sig)
+    return ("zip", zip_sig)
+
+
+def _read_zip_member_text(
+    zip_path: Path,
+    member: str,
+    *,
+    _zf: zipfile.ZipFile | None = None,
+) -> str | None:
+    if _zf is not None:
+        try:
+            with _zf.open(member, "r") as handle:
+                return handle.read().decode("utf-8")
+        except KeyError:
+            return None
     if not zip_path.is_file():
         return None
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -80,6 +148,7 @@ def load_codebook_text(
     *,
     custom_dir: Path | None = None,
     builtin_zip: Path | None = None,
+    _zf: zipfile.ZipFile | None = None,
 ) -> str | None:
     """Load raw codebook JSON text, preferring valid on-disk custom codes over codes_builtin.zip."""
     code_str = _validate_lookup(platform, device_code)
@@ -95,7 +164,7 @@ def load_codebook_text(
                 return disk_text
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
-        builtin_text = _read_zip_member_text(zip_path, member)
+        builtin_text = _read_zip_member_text(zip_path, member, _zf=_zf)
         if builtin_text is not None:
             _LOGGER.warning(
                 "Ignoring invalid on-disk codebook %s; falling back to built-in bundle",
@@ -104,7 +173,7 @@ def load_codebook_text(
             return builtin_text
         return disk_path.read_text(encoding="utf-8")
 
-    return _read_zip_member_text(zip_path, member)
+    return _read_zip_member_text(zip_path, member, _zf=_zf)
 
 
 def list_climate_catalog(
@@ -113,10 +182,15 @@ def list_climate_catalog(
     builtin_zip: Path | None = None,
 ) -> list[dict]:
     """Return sorted Broadlink/Base64 climate entries merged from built-in bundle and custom dir."""
-    by_code: dict[int, dict] = {}
     zip_path = builtin_zip or BUILTIN_ZIP_PATH
     climate_dir = (custom_dir or CUSTOM_CODES_DIR) / "climate"
+    cache_key = (_file_stat_sig(zip_path), str(climate_dir), _dir_json_sig(climate_dir))
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(cache_key)
+    if cached is not None:
+        return [dict(item) for item in cached]
 
+    by_code: dict[int, dict] = {}
     zf = zipfile.ZipFile(zip_path, "r") if zip_path.is_file() else None
     try:
         zip_infos: dict[str, zipfile.ZipInfo] = {}
@@ -203,4 +277,9 @@ def list_climate_catalog(
         if zf is not None:
             zf.close()
 
-    return [by_code[code] for code in sorted(by_code)]
+    result = tuple(by_code[code] for code in sorted(by_code))
+    with _CATALOG_CACHE_LOCK:
+        if len(_CATALOG_CACHE) >= _MAX_CATALOG_CACHE:
+            _CATALOG_CACHE.clear()
+        _CATALOG_CACHE[cache_key] = result
+    return [dict(item) for item in result]

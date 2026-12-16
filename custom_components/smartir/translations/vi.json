@@ -5,101 +5,125 @@
       "user": {
         "title": "SmartIR",
         "menu_options": {
-          "climate": "Climate UFO-R4Z (thử nghiệm)",
-          "updater": "Thiết lập updater hiện có"
+          "climate": "Thêm điều hòa UFO-R4Z (2 chiều)",
+          "updater": "Cài đặt tự động cập nhật"
         }
       },
       "updater": {
-        "title": "SmartIR updater",
+        "title": "Cập nhật SmartIR",
         "data": {
-          "check_updates": "Kiểm tra cập nhật",
+          "check_updates": "Tự kiểm tra cập nhật",
           "update_branch": "Nhánh cập nhật"
         }
       },
       "climate": {
         "title": "Chọn hãng điều hòa",
         "data": {
-          "manufacturer": "Hãng"
+          "manufacturer": "Hãng điều hòa"
         }
       },
       "climate_capture": {
         "title": "Nhận diện remote {manufacturer} (Bước 1/2)",
-        "description": "1) Đặt remote {manufacturer} ở chế độ Cool 24–25°C (quạt Auto hoặc Low). Nếu remote đang tắt, chuẩn bị bấm nút BẬT (ON); nếu đang bật Cool sẵn, chuẩn bị bấm Giảm nhiệt độ (Temp -). Tránh bấm OFF, Swing, Timer hoặc Eco.\n2) Giữ remote cách UFO-R4Z khoảng 0,5–1,5 m.\n3) Bấm Gửi, rồi bấm nút đó đúng 1 lần về phía UFO-R4Z trong vòng 30 giây.",
+        "description": "1) Đặt remote {manufacturer} ở chế độ Làm lạnh (Cool) 24–25°C (quạt Auto hoặc Low). Nếu remote đang tắt, chuẩn bị bấm nút BẬT (ON); nếu đang bật Cool sẵn, chuẩn bị bấm Giảm nhiệt độ (Temp -). Tránh bấm Tắt (OFF), Đảo gió, Hẹn giờ hoặc Eco.\n2) Cầm remote hướng vào UFO-R4Z ở khoảng cách 0,5–1,5 m.\n3) Bấm GỬI trước, sau đó bấm nút đó đúng 1 lần về phía UFO-R4Z trong vòng 30 giây.",
         "data": {
-          "controller_data": "MQTT base topic (không có /set)",
+          "controller_data": "Topic MQTT của UFO-R4Z (không có /set)",
           "remote_model": "Model remote hoặc điều hòa (không bắt buộc)"
         }
       },
       "climate_capture_second": {
         "title": "Xác nhận nhịp tăng nhiệt độ {manufacturer} (Bước 2/2)",
-        "description": "Đã thu bước 1 ({pulses} xung; trạng thái: {first_status}; gợi ý ban đầu: {first_match_count} mã).\nGiữ lựa chọn \"Capture 2nd press: Temp +\", bấm Gửi rồi bấm nút Tăng nhiệt độ (Temp +) đúng 1 lần về phía UFO-R4Z trong 30 giây để xác nhận bit đổi nhiệt độ (hoặc chọn bỏ qua để chọn mã ngay).",
+        "description": "Đã thu bước 1 ({pulses} xung · trạng thái: {first_status}).\nKết quả so khớp: {top_match}{brand_note}\nĐể xác nhận chính xác hơn, giữ nguyên lựa chọn \"Chụp lần 2: bấm Tăng nhiệt độ (Temp +)\", bấm GỬI rồi bấm nút Tăng nhiệt độ (Temp +) đúng 1 lần về phía UFO-R4Z trong 30 giây (hoặc chọn bỏ qua để đi tới chọn mã ngay).",
         "data": {
-          "action": "Thao tác tiếp theo"
+          "action": "Bước tiếp theo"
         }
       },
       "climate_code": {
-        "title": "Chọn mã thư viện",
-        "description": "{manufacturer}: đã thu {captures} lệnh ({pulses} xung), trạng thái {matching}, {matched_count} mã khớp nhất. Các mã có dấu ★ được xếp hạng ưu tiên (% khớp; Δ+ = khớp nhịp Temp +); toàn bộ mã khác của hãng vẫn hiển thị bên dưới.",
+        "title": "Chọn mã điều hòa",
+        "description": "{manufacturer}: đã thu {captures} lệnh ({pulses} xung · trạng thái: {matching}).\nMã phù hợp nhất: {top_match}\nCác mã có dấu ★ được xếp hạng khớp cao nhất (% khớp; Δ+ = đã khớp nhịp Temp +); toàn bộ mã khác của hãng cũng hiển thị bên dưới.",
         "data": {
-          "device_code": "Model / mã thư viện"
+          "device_code": "Model / mã điều hòa"
         }
       },
       "climate_review": {
-        "title": "Xem lại và thử",
-        "description": "Phản hồi remote được bật tự động mặc định; các tham số thời gian nâng cao nằm trong Configure sau khi lưu. Tùy chọn: thử phát 1 lệnh IR thật, hoặc capture 2 lần để lưu overlay xác thực. {tested}",
+        "title": "Kiểm tra điều khiển và lưu",
+        "description": "Chế độ đồng bộ phản hồi từ remote vật lý được bật tự động mặc định; các thông số nâng cao có thể chỉnh trong Cấu hình (Configure) sau khi lưu. Tùy chọn: bạn có thể phát thử 1 lệnh IR thật, hoặc thu 2 lần để lưu mẫu xác thực trước khi lưu. {tested}",
         "data": {
-          "name": "Tên",
-          "controller_data": "MQTT base topic (không có /set)",
-          "feedback_mode": "Chế độ phản hồi remote",
-          "action": "Thao tác: thử, capture reference/holdout, hoặc lưu"
+          "name": "Tên thiết bị điều hòa",
+          "controller_data": "Topic MQTT của UFO-R4Z (không có /set)",
+          "feedback_mode": "Chế độ phản hồi từ remote vật lý",
+          "action": "Thao tác"
         }
       }
     },
+    "progress": {
+      "capturing_step1": "Đang lắng nghe tín hiệu remote {manufacturer} từ UFO-R4Z... Hãy bấm nút trên remote 1 lần trong vòng 30 giây.",
+      "matching_step1": "Đã thu được {pulses} xung — đang giải mã và so khớp với thư viện {manufacturer}...",
+      "capturing_step2": "Đang chờ bấm Tăng nhiệt độ (Temp +) trên remote {manufacturer}... Hãy bấm 1 lần về phía UFO-R4Z trong vòng 30 giây.",
+      "matching_step2": "Đã thu được {pulses} xung — đang đối chiếu nhịp tăng nhiệt độ trong thư viện {manufacturer}..."
+    },
     "error": {
-      "invalid_profile_or_controller": "Profile/controller không hợp lệ, topic đã có climate, hoặc RX-only đang tắt feedback. Không đổi được topic trong Options.",
-      "test_failed": "Không gửi được lệnh thử. Kiểm tra topic MQTT/controller rồi thử lại.",
-      "capture_failed": "Không nhận được capture remote mới kịp thời. Kiểm tra topic/controller rồi thử lại.",
-      "test_required": "Hãy phát lệnh thử trước, rồi capture đúng trạng thái đó từ remote thật.",
-      "holdout_failed": "Capture lần hai không khớp reference có nhãn. Climate và overlay không bị thay đổi.",
-      "overlay_failed": "Không lưu được overlay verified (có thể đã tồn tại). Capture có sẵn không bị ghi đè."
+      "invalid_profile_or_controller": "Mã điều hòa hoặc topic MQTT không hợp lệ, topic đã được dùng cho thiết bị khác, hoặc mã chỉ nhận (RX-only) nhưng đang tắt phản hồi. Không thể đổi topic trong Cấu hình.",
+      "test_failed": "Không gửi được lệnh phát thử. Hãy kiểm tra lại topic MQTT và kết nối UFO-R4Z rồi thử lại.",
+      "capture_failed": "Không nhận được tín hiệu IR mới trong thời gian chờ. Hãy kiểm tra topic UFO-R4Z và thử bấm lại gần hơn.",
+      "test_required": "Hãy phát thử 1 lệnh trước, rồi bấm đúng trạng thái đó trên remote thật để xác thực.",
+      "holdout_failed": "Tín hiệu bấm lần hai không khớp với lần đầu. Chưa có dữ liệu hay trạng thái nào bị thay đổi.",
+      "overlay_failed": "Không lưu được mẫu xác thực (có thể file đã tồn tại trước đó). Các mẫu hiện có được giữ nguyên."
     },
     "abort": {
-      "single_instance_allowed": "Updater settings already exist.",
-      "already_configured": "This controller is already configured."
+      "single_instance_allowed": "Mục cài đặt cập nhật SmartIR đã tồn tại.",
+      "already_configured": "Bộ phát hồng ngoại (topic MQTT) này đã được cấu hình rồi."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "SmartIR options",
+        "title": "Cấu hình SmartIR",
         "description": "{pause_status}",
         "data": {
-          "name": "Tên",
-          "device_code": "Số profile ngoài integration",
-          "controller_data": "MQTT base topic (không có /set)",
-          "feedback_mode": "Chế độ phản hồi remote",
-          "tx_guard": "Guard sau TX thử nghiệm (giây)",
-          "stop_wait": "Chờ STOP thử nghiệm (giây)",
-          "rearm_delay": "Độ trễ bật lại mắt thu sau RX (giây)",
-          "converter_auto_rearm": "Tự bật lại mắt thu trên Z2M (opt-in Z2M 2.14.3)",
-          "resume_feedback": "Mở lại điều khiển & phản hồi IR ngay (đang tạm dừng học lệnh ngoài)",
-          "check_updates": "Kiểm tra cập nhật",
+          "name": "Tên thiết bị điều hòa",
+          "device_code": "Mã thiết bị (device code)",
+          "controller_data": "Topic MQTT của UFO-R4Z (không có /set)",
+          "feedback_mode": "Chế độ phản hồi từ remote vật lý",
+          "tx_guard": "Thời gian chặn dội lại sau khi phát TX (giây)",
+          "stop_wait": "Độ trễ lệnh STOP thử nghiệm (giây)",
+          "rearm_delay": "Độ trễ bật lại mắt thu sau khi nhận RX (giây)",
+          "converter_auto_rearm": "Tự bật lại mắt thu trên Zigbee2MQTT (tùy chọn Z2M 2.14.3)",
+          "resume_feedback": "Mở lại điều khiển & phản hồi IR ngay (đang tạm dừng để học lệnh ngoài)",
+          "check_updates": "Tự kiểm tra cập nhật",
           "update_branch": "Nhánh cập nhật"
         }
       }
     },
     "error": {
-      "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change."
+      "invalid_profile_or_controller": "Mã thiết bị hoặc topic MQTT không hợp lệ, bị trùng controller, hoặc mã RX-only đang tắt phản hồi. Không thể đổi topic MQTT tại đây."
     }
   },
   "selector": {
     "feedback_mode": {
       "options": {
-        "protocol": "Tự động đồng bộ remote (Khuyên dùng)",
-        "verified": "Chỉ đồng bộ lệnh đã học xác thực",
-        "observe": "Chỉ theo dõi chẩn đoán (không đổi thẻ)",
-        "off": "Tắt phản hồi remote",
-        "candidate": "Chẩn đoán cũ (candidate)"
+        "protocol": "Tự động đồng bộ từ remote (Khuyên dùng)",
+        "verified": "Chỉ đồng bộ các trạng thái đã học xác thực",
+        "observe": "Chỉ theo dõi chẩn đoán (không đổi trạng thái thẻ)",
+        "off": "Tắt phản hồi (chỉ điều khiển từ Home Assistant)",
+        "candidate": "Chế độ cũ (chẩn đoán candidate)"
+      }
+    },
+    "capture_second_action": {
+      "options": {
+        "capture_temp_up": "Chụp lần 2: bấm Tăng nhiệt độ (Temp +) — Khuyên dùng",
+        "continue": "Bỏ qua bước 2 và chọn mã ngay",
+        "retry": "Thu lại tín hiệu bước 1"
+      }
+    },
+    "review_action": {
+      "options": {
+        "test_on": "Phát thử 1 lệnh BẬT (ON) hợp lệ",
+        "test_lower": "Phát thử mức nhiệt độ thấp nhất",
+        "test_higher": "Phát thử mức nhiệt độ cao nhất",
+        "test_off": "Phát thử lệnh TẮT (OFF)",
+        "capture_reference": "Thu mẫu remote lần 1 cho trạng thái vừa phát thử",
+        "capture_holdout": "Thu mẫu remote lần 2 để xác thực trùng khớp",
+        "save": "Lưu thiết bị điều hòa"
       }
     }
   }

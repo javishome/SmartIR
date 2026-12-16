@@ -32,14 +32,14 @@
       },
       "climate_capture_second": {
         "title": "Confirm {manufacturer} temperature step (Step 2/2)",
-        "description": "Captured step 1 ({pulses} pulses; status: {first_status}; initial matches: {first_match_count}).\nKeep \"Capture 2nd press: Temp +\" selected, click Submit, then press Temp + once toward the UFO-R4Z within 30 seconds to verify temperature-step bits (or skip to select a code now).",
+        "description": "Captured step 1 ({pulses} pulses; status: {first_status}).\nTop match: {top_match}{brand_note}\nKeep \"Capture 2nd press: Temp + (Recommended)\" selected, click Submit, then press Temp + once toward the UFO-R4Z within 30 seconds to verify temperature-step bits (or skip to select a code now).",
         "data": {
           "action": "Next step"
         }
       },
       "climate_code": {
         "title": "Choose library code",
-        "description": "{manufacturer}: captured {captures} frame(s) ({pulses} pulses), status {matching}, {matched_count} top match(es). Codes marked ★ are ranked best (% match; Δ+ = Temp + confirmed); all other codes for this brand are listed below.",
+        "description": "{manufacturer}: captured {captures} frame(s) ({pulses} pulses; status: {matching}).\nTop match: {top_match}\nCodes marked ★ are ranked best (% match; Δ+ = Temp + confirmed); all other codes for this brand are listed below.",
         "data": {
           "device_code": "Model / library code"
         }
@@ -54,6 +54,12 @@
           "action": "Action: test, capture reference/holdout, or save"
         }
       }
+    },
+    "progress": {
+      "capturing_step1": "Listening for {manufacturer} remote on UFO-R4Z... Press the button once within 30 seconds.",
+      "matching_step1": "Captured {pulses} pulses — decoding and matching against {manufacturer} library...",
+      "capturing_step2": "Listening for Temp + on {manufacturer} remote via UFO-R4Z... Press Temp + once within 30 seconds.",
+      "matching_step2": "Captured {pulses} pulses — verifying Temp + step against {manufacturer} library..."
     },
     "error": {
       "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for an RX-only profile. Options cannot change the controller topic.",
@@ -100,6 +106,24 @@
         "observe": "Observe / diagnostic only (no state change)",
         "off": "Off (HA control only)",
         "candidate": "Candidate (legacy diagnostic)"
+      }
+    },
+    "capture_second_action": {
+      "options": {
+        "capture_temp_up": "Capture 2nd press: Temp + (Recommended)",
+        "continue": "Skip 2nd press and choose code now",
+        "retry": "Retry 1st capture"
+      }
+    },
+    "review_action": {
+      "options": {
+        "test_on": "Test a valid ON state",
+        "test_lower": "Test the lowest temperature",
+        "test_higher": "Test the highest temperature",
+        "test_off": "Test OFF",
+        "capture_reference": "Capture the remote once for the tested state",
+        "capture_holdout": "Capture the same remote state a second time",
+        "save": "Save climate"
       }
     }
   }

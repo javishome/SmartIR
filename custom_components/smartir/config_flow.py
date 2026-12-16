@@ -1,4 +1,5 @@
 """Keep the updater entry; add one UI-configured climate per IR controller."""
+import asyncio
 from functools import partial
 import voluptuous as vol
 from homeassistant import config_entries
@@ -8,7 +9,7 @@ from homeassistant.exceptions import HomeAssistantError
 from . import DOMAIN, CONF_CHECK_UPDATES, CONF_UPDATE_BRANCH, DEFAULT_BRANCH, UPDATE_BRANCHES
 from .ir_profile import (bundled_catalog, load_profile, match_bundled_manufacturer,
                          profile_test_reference, signed_timings, verify_labeled_holdout,
-                         write_verified_overlay)
+                         warm_manufacturer_match_cache, write_verified_overlay)
 from .zs06 import ZS06Controller, validate_topic
 
 try:
@@ -23,23 +24,76 @@ FEEDBACK_MODE_LABELS = {
     "off": "Off (HA control only)",
 }
 
+CAPTURE_SECOND_ACTIONS = {
+    "capture_temp_up": "Capture 2nd press: Temp + (Recommended)",
+    "continue": "Skip 2nd press and choose code now",
+    "retry": "Retry 1st capture",
+}
+
+REVIEW_ACTIONS = {
+    "test_on": "Test a valid ON state",
+    "test_lower": "Test the lowest temperature",
+    "test_higher": "Test the highest temperature",
+    "test_off": "Test OFF",
+    "capture_reference": "Capture the remote once for the tested state",
+    "capture_holdout": "Capture the same remote state a second time",
+    "save": "Save climate",
+}
+
+
+def _translated_select(options, fallback_labels, translation_key):
+    if getattr(ha_selector, "SelectSelector", None) is not None:
+        return ha_selector.SelectSelector(
+            ha_selector.SelectSelectorConfig(
+                options=list(options),
+                mode=ha_selector.SelectSelectorMode.DROPDOWN,
+                translation_key=translation_key,
+            )
+        )
+    return vol.In(fallback_labels)
+
 
 def _feedback_mode_selector(include_candidate=False):
     options = list(FEEDBACK_MODE_LABELS)
     if include_candidate:
         options.append("candidate")
-    if getattr(ha_selector, "SelectSelector", None) is not None:
-        return ha_selector.SelectSelector(
-            ha_selector.SelectSelectorConfig(
-                options=options,
-                mode=ha_selector.SelectSelectorMode.DROPDOWN,
-                translation_key="feedback_mode",
-            )
-        )
     labels = dict(FEEDBACK_MODE_LABELS)
     if include_candidate:
         labels["candidate"] = "Candidate (legacy diagnostic)"
-    return vol.In(labels)
+    return _translated_select(options, labels, "feedback_mode")
+
+
+def _format_top_match_summary(result, catalog):
+    """Build a concise summary of top matched codebook(s) and decoded IR state."""
+    candidates = result.get("candidates") or ()
+    decoded = result.get("decoded")
+    proto_txt = ""
+    if isinstance(decoded, dict) and decoded.get("checksum_ok"):
+        parts = [decoded.get("protocol") or decoded.get("brand") or ""]
+        if decoded.get("mode"):
+            parts.append(str(decoded["mode"]))
+        temp = decoded.get("temperature")
+        if temp is not None:
+            parts.append(f"{temp:g}°C" if isinstance(temp, (int, float)) else f"{temp}°C")
+        proto_txt = " · ".join(p for p in parts if p)
+    if not candidates:
+        return f"0 ({proto_txt})" if proto_txt else "0"
+    by_code = {item["device_code"]: item for item in catalog}
+    formatted = []
+    for idx, cand in enumerate(candidates[:2]):
+        code = cand["device_code"]
+        item = by_code.get(code)
+        pct = round(cand.get("similarity", 0.0) * 100)
+        delta = ", Δ+" if cand.get("delta_match", 0) >= 0.5 else ""
+        if idx == 0:
+            tag = " [Custom]" if (cand.get("custom") or (item and item.get("custom"))) else ""
+            models = ", ".join((item.get("models") or ())[:2]) if item else ""
+            model_part = f" — {models}" if models else ""
+            extra = f" · {proto_txt}" if proto_txt else ""
+            formatted.append(f"★ #{code}{tag}{model_part} ({pct}%{delta}{extra})")
+        else:
+            formatted.append(f"#{code} ({pct}%{delta})")
+    return "; ".join(formatted)
 
 
 def updater_schema(current):
@@ -84,11 +138,9 @@ def capture_schema(current):
 
 def capture_second_schema():
     return vol.Schema({
-        vol.Required("action", default="capture_temp_up"): vol.In({
-            "capture_temp_up": "Capture 2nd press: Temp + (Recommended)",
-            "continue": "Skip 2nd press and choose code now",
-            "retry": "Retry 1st capture",
-        }),
+        vol.Required("action", default="capture_temp_up"): _translated_select(
+            CAPTURE_SECOND_ACTIONS, CAPTURE_SECOND_ACTIONS, "capture_second_action"
+        ),
     })
 
 
@@ -128,15 +180,9 @@ def review_schema(current):
         vol.Required("name", default=current.get("name", "SmartIR UFO-R4Z")): str,
         vol.Required("controller_data", default=current.get("controller_data", "zigbee2mqtt/0xb0e8e8fffe3b0dc6")): str,
         vol.Optional("feedback_mode", default=feedback_mode): _feedback_mode_selector(include_candidate=False),
-        vol.Required("action", default="save"): vol.In({
-            "test_on": "Test a valid ON state",
-            "test_lower": "Test the lowest temperature",
-            "test_higher": "Test the highest temperature",
-            "test_off": "Test OFF",
-            "capture_reference": "Capture the remote once for the tested state",
-            "capture_holdout": "Capture the same remote state a second time",
-            "save": "Save climate",
-        }),
+        vol.Required("action", default="save"): _translated_select(
+            REVIEW_ACTIONS, REVIEW_ACTIONS, "review_action"
+        ),
     })
 
 
@@ -216,39 +262,142 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         catalog = await self.hass.async_add_executor_job(bundled_catalog)
         if user_input is not None:
             self._manufacturer = user_input["manufacturer"]
+            if callable(getattr(self.hass, "async_create_task", None)):
+                async def _warm_brand(brand=self._manufacturer):
+                    try:
+                        await self.hass.async_add_executor_job(warm_manufacturer_match_cache, brand)
+                    except Exception:
+                        pass
+                self.hass.async_create_task(_warm_brand())
             return await self.async_step_climate_capture()
         return self.async_show_form(step_id="climate", data_schema=manufacturer_schema(catalog))
 
+    def _supports_progress(self):
+        return (
+            callable(getattr(self, "async_show_progress", None))
+            and callable(getattr(self, "async_show_progress_done", None))
+            and callable(getattr(self.hass, "async_create_task", None))
+            and getattr(self, "flow_id", None) is not None
+        )
+
+    def _commit_match_result(self, capture_data, timings_list, result, catalog):
+        self._capture = capture_data
+        self._capture_timings = list(timings_list)
+        self._matched_candidates = result["candidates"]
+        self._shortlisted_codes = [item["device_code"] for item in result["candidates"]]
+        self._match_status = result["status"]
+        self._top_match_summary = _format_top_match_summary(result, catalog)
+
     async def async_step_climate_capture(self, user_input=None):
         """Use guided physical remote captures to rank matching library codes."""
-        current = getattr(self, "_capture", {})
+        current = getattr(self, "_pending_capture", getattr(self, "_capture", {}))
         errors = {}
+        if user_input is None and getattr(self, "_step1_error", None):
+            errors["base"] = self._step1_error
+            self._step1_error = None
         if user_input is not None:
             try:
                 topic = validate_controller(self.hass, user_input["controller_data"])
             except ValueError:
                 errors["base"] = "invalid_profile_or_controller"
             else:
+                pending = {**user_input, "controller_data": topic}
+                self._pending_capture = pending
+                if self._supports_progress():
+                    self._step1_capture_task = None
+                    self._step1_match_task = None
+                    self._step1_error = None
+                    self._pending_timings1 = None
+                    self._pending_result1 = None
+                    self._pending_catalog1 = None
+                    return await self.async_step_climate_capture_wait()
                 try:
                     raw = await capture_profile(self.hass, {"tx_enabled": False}, topic)
                     timings = signed_timings(raw["timings"])
                     result = await self._match_with_brand_fallback(timings)
+                    catalog = await self.hass.async_add_executor_job(bundled_catalog)
                 except (HomeAssistantError, ValueError, OSError, TimeoutError):
                     errors["base"] = "capture_failed"
                 else:
-                    self._capture = {**user_input, "controller_data": topic}
-                    self._capture_timings = [timings]
-                    self._matched_candidates = result["candidates"]
-                    self._shortlisted_codes = [item["device_code"] for item in result["candidates"]]
-                    self._match_status = result["status"]
+                    self._commit_match_result(pending, [timings], result, catalog)
                     return await self.async_step_climate_capture_second()
         return self.async_show_form(
             step_id="climate_capture", data_schema=capture_schema(current), errors=errors,
             description_placeholders={"manufacturer": self._manufacturer})
 
+    async def async_step_climate_capture_wait(self, user_input=None):
+        """Show 2-phase live progress for step 1 IR capture and matching."""
+        capture_task = getattr(self, "_step1_capture_task", None)
+        if capture_task is None:
+            topic = self._pending_capture["controller_data"]
+
+            async def _run_capture1():
+                try:
+                    raw = await capture_profile(self.hass, {"tx_enabled": False}, topic)
+                    self._pending_timings1 = signed_timings(raw["timings"])
+                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                    self._step1_error = "capture_failed"
+
+            self._step1_capture_task = self.hass.async_create_task(_run_capture1())
+            return self.async_show_progress(
+                step_id="climate_capture_wait",
+                progress_action="capturing_step1",
+                progress_task=self._step1_capture_task,
+                description_placeholders={"manufacturer": self._manufacturer},
+            )
+        if not capture_task.done():
+            return self.async_show_progress(
+                step_id="climate_capture_wait",
+                progress_action="capturing_step1",
+                progress_task=capture_task,
+                description_placeholders={"manufacturer": self._manufacturer},
+            )
+        if getattr(self, "_step1_error", None):
+            self._step1_capture_task = None
+            self._step1_match_task = None
+            return self.async_show_progress_done(next_step_id="climate_capture")
+
+        timings1 = self._pending_timings1
+        match_task = getattr(self, "_step1_match_task", None)
+        if match_task is None:
+            async def _run_match1():
+                try:
+                    self._pending_result1 = await self._match_with_brand_fallback(timings1)
+                    self._pending_catalog1 = await self.hass.async_add_executor_job(bundled_catalog)
+                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                    self._step1_error = "capture_failed"
+
+            self._step1_match_task = self.hass.async_create_task(_run_match1())
+            return self.async_show_progress(
+                step_id="climate_capture_wait",
+                progress_action="matching_step1",
+                progress_task=self._step1_match_task,
+                description_placeholders={
+                    "manufacturer": self._manufacturer,
+                    "pulses": str(len(timings1)),
+                },
+            )
+        if not match_task.done():
+            return self.async_show_progress(
+                step_id="climate_capture_wait",
+                progress_action="matching_step1",
+                progress_task=match_task,
+                description_placeholders={
+                    "manufacturer": self._manufacturer,
+                    "pulses": str(len(timings1)),
+                },
+            )
+        self._step1_capture_task = None
+        self._step1_match_task = None
+        if getattr(self, "_step1_error", None):
+            return self.async_show_progress_done(next_step_id="climate_capture")
+        self._commit_match_result(self._pending_capture, [timings1], self._pending_result1, self._pending_catalog1)
+        return self.async_show_progress_done(next_step_id="climate_capture_second")
+
     async def _match_with_brand_fallback(self, *frames):
         first = frames[0]
         extra = list(frames[1:])
+        self._brand_switched_from = None
         result = await self.hass.async_add_executor_job(
             partial(match_bundled_manufacturer, self._manufacturer, first, limit=5, extra_timings_us=extra))
         detected = result.get("detected_brand")
@@ -258,6 +407,7 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 fallback = await self.hass.async_add_executor_job(
                     partial(match_bundled_manufacturer, detected, first, limit=5, extra_timings_us=extra))
                 if fallback["candidates"]:
+                    self._brand_switched_from = self._manufacturer
                     self._manufacturer = detected
                     return fallback
         return result
@@ -266,25 +416,36 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Optionally capture a Temp+ press to confirm temperature-bit encoding."""
         errors = {}
         first_timings = getattr(self, "_capture_timings", [()])[0]
+        if user_input is None and getattr(self, "_step2_error", None):
+            errors["base"] = self._step2_error
+            self._step2_error = None
         if user_input is not None:
             action = user_input["action"]
             if action == "retry":
                 return await self.async_step_climate_capture()
             if action == "continue":
                 return await self.async_step_climate_code()
+            if self._supports_progress():
+                self._step2_capture_task = None
+                self._step2_match_task = None
+                self._step2_error = None
+                self._pending_timings2 = None
+                self._pending_result2 = None
+                self._pending_catalog2 = None
+                return await self.async_step_climate_capture_second_wait()
             try:
                 raw2 = await capture_profile(
                     self.hass, {"tx_enabled": False}, self._capture["controller_data"])
                 timings2 = signed_timings(raw2["timings"])
                 result = await self._match_with_brand_fallback(first_timings, timings2)
+                catalog = await self.hass.async_add_executor_job(bundled_catalog)
             except (HomeAssistantError, ValueError, OSError, TimeoutError):
                 errors["base"] = "capture_failed"
             else:
-                self._capture_timings = [first_timings, timings2]
-                self._matched_candidates = result["candidates"]
-                self._shortlisted_codes = [item["device_code"] for item in result["candidates"]]
-                self._match_status = result["status"]
+                self._commit_match_result(self._capture, [first_timings, timings2], result, catalog)
                 return await self.async_step_climate_code()
+        switched = getattr(self, "_brand_switched_from", None)
+        brand_note = f" ({switched} → {self._manufacturer})" if switched else ""
         return self.async_show_form(
             step_id="climate_capture_second",
             data_schema=capture_second_schema(),
@@ -294,7 +455,79 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "pulses": str(len(first_timings)),
                 "first_status": getattr(self, "_match_status", "unknown"),
                 "first_match_count": str(len(getattr(self, "_matched_candidates", ()))),
+                "top_match": getattr(self, "_top_match_summary", "0"),
+                "brand_note": brand_note,
             })
+
+    async def async_step_climate_capture_second_wait(self, user_input=None):
+        """Show 2-phase live progress for step 2 Temp+ capture and matching."""
+        capture_task = getattr(self, "_step2_capture_task", None)
+        if capture_task is None:
+            topic = self._capture["controller_data"]
+
+            async def _run_capture2():
+                try:
+                    raw2 = await capture_profile(self.hass, {"tx_enabled": False}, topic)
+                    self._pending_timings2 = signed_timings(raw2["timings"])
+                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                    self._step2_error = "capture_failed"
+
+            self._step2_capture_task = self.hass.async_create_task(_run_capture2())
+            return self.async_show_progress(
+                step_id="climate_capture_second_wait",
+                progress_action="capturing_step2",
+                progress_task=self._step2_capture_task,
+                description_placeholders={"manufacturer": self._manufacturer},
+            )
+        if not capture_task.done():
+            return self.async_show_progress(
+                step_id="climate_capture_second_wait",
+                progress_action="capturing_step2",
+                progress_task=capture_task,
+                description_placeholders={"manufacturer": self._manufacturer},
+            )
+        if getattr(self, "_step2_error", None):
+            self._step2_capture_task = None
+            self._step2_match_task = None
+            return self.async_show_progress_done(next_step_id="climate_capture_second")
+
+        first_timings = getattr(self, "_capture_timings", [()])[0]
+        timings2 = self._pending_timings2
+        match_task = getattr(self, "_step2_match_task", None)
+        if match_task is None:
+            async def _run_match2():
+                try:
+                    self._pending_result2 = await self._match_with_brand_fallback(first_timings, timings2)
+                    self._pending_catalog2 = await self.hass.async_add_executor_job(bundled_catalog)
+                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                    self._step2_error = "capture_failed"
+
+            self._step2_match_task = self.hass.async_create_task(_run_match2())
+            return self.async_show_progress(
+                step_id="climate_capture_second_wait",
+                progress_action="matching_step2",
+                progress_task=self._step2_match_task,
+                description_placeholders={
+                    "manufacturer": self._manufacturer,
+                    "pulses": str(len(timings2)),
+                },
+            )
+        if not match_task.done():
+            return self.async_show_progress(
+                step_id="climate_capture_second_wait",
+                progress_action="matching_step2",
+                progress_task=match_task,
+                description_placeholders={
+                    "manufacturer": self._manufacturer,
+                    "pulses": str(len(timings2)),
+                },
+            )
+        self._step2_capture_task = None
+        self._step2_match_task = None
+        if getattr(self, "_step2_error", None):
+            return self.async_show_progress_done(next_step_id="climate_capture_second")
+        self._commit_match_result(self._capture, [first_timings, timings2], self._pending_result2, self._pending_catalog2)
+        return self.async_show_progress_done(next_step_id="climate_code")
 
     async def async_step_climate_code(self, user_input=None):
         catalog = await self.hass.async_add_executor_job(bundled_catalog)
@@ -316,6 +549,7 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "matched_count": str(len(matched)),
                 "captures": str(len(captures)),
                 "pulses": ", ".join(str(len(item)) for item in captures) or "0",
+                "top_match": getattr(self, "_top_match_summary", "0"),
             })
 
     async def async_step_climate_review(self, user_input=None):

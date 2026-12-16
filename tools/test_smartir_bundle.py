@@ -1061,6 +1061,167 @@ class SmartIRBundleTests(unittest.TestCase):
 
         asyncio.run(run_climate_sync())
 
+    def test_lg28_lg2_dual_inverter_decoder_and_feedback(self):
+        import base64
+
+        _install_stubs()
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        smartir = importlib.import_module("custom_components.smartir")
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        ir_decoder = importlib.import_module("custom_components.smartir.ir_decoder")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+        loader = importlib.import_module("custom_components.smartir.codes_loader")
+
+        # 1. All compilable bundled LG1 & LG2 (+ Friedrich LG2 3200) codebooks must infer LG-28
+        for code in (1061, 1062, 1063, 1064, 1065, 1066, 1068, 1069, 1070, 3200):
+            prof = ir_profile.compile_legacy_profile(str(ROOT), code)
+            self.assertEqual(prof["protocols"], frozenset({"LG-28"}), code)
+
+        # Non-LG / non-Friedrich codebooks must not false-match LG-28
+        for item in loader.list_climate_catalog():
+            if item["manufacturer"].strip().lower() in ("lg", "friedrich"):
+                continue
+            try:
+                comp = ir_profile.compile_broadlink_codebook(item["device_code"])
+            except ValueError:
+                continue
+            for ref in comp["candidate_references"][:8]:
+                dec = ir_decoder.decode_ac_ir(ref["timings_us"])
+                if dec and dec.get("checksum_ok"):
+                    self.assertNotEqual(dec["protocol"], "LG-28", item["device_code"])
+
+        def build_lg_timings(val: int, *, hdr=(3334, 9934), mark=535, space0=520, space1=1590):
+            out = [hdr[0], hdr[1]]
+            for bit in range(27, -1, -1):
+                out.extend([mark, space1 if (val >> bit) & 1 else space0])
+            out.append(mark)
+            return out
+
+        # 2. Direct decode of LG2 / Dual Inverter frames (including 4-bit fan nibbles 0x9, 0xA & non-state filter)
+        cases = (
+            (0x88C0051, ("OFF", "off", None, None)),
+            (0x880815E, ("ON", "cool", 16.0, "auto")),
+            (0x8808109, ("ON", "cool", 16.0, "low")),
+            (0x8808192, ("ON", "cool", 16.0, "med-low (2)")),
+            (0x88081A3, ("ON", "cool", 16.0, "med-high (4)")),
+            (0x880814D, ("ON", "cool", 16.0, "high")),
+            (0x880999B, ("ON", "dry", 24.0, "med-low (2)")),
+            (0x880A32F, ("ON", "fan_only", None, "mid")),
+            (0x880A352, ("ON", "fan_only", None, "auto")),
+        )
+        for code_val, exp in cases:
+            dec = ir_decoder.decode_ac_ir(build_lg_timings(code_val))
+            self.assertIsNotNone(dec, f"0x{code_val:07X}")
+            self.assertEqual(dec["protocol"], "LG-28")
+            self.assertTrue(dec["checksum_ok"], f"0x{code_val:07X}")
+            self.assertEqual(dec["extra"]["variant"], "LG2")
+            self.assertEqual((dec["power"], dec["mode"], dec["temperature"], dec["fan"]), exp, f"0x{code_val:07X}")
+
+        # 6-speed codebook 1066 fan mapping for Dual Inverter nibbles 0x9 -> level2 and 0xA -> level4
+        prof_1066 = ir_profile.compile_legacy_profile(str(ROOT), 1066)
+        mapped_l2 = ir_decoder.decode_profile_protocol(build_lg_timings(0x8808192), prof_1066)
+        mapped_l4 = ir_decoder.decode_profile_protocol(build_lg_timings(0x88081A3), prof_1066)
+        self.assertEqual(mapped_l2["state"]["fan"], "level2")
+        self.assertEqual(mapped_l4["state"]["fan"], "level4")
+
+        # Non-state special LG frames (Display Light 0x88C00A6, Swing 0x8813149) must return None
+        self.assertIsNone(ir_decoder.decode_ac_ir(build_lg_timings(0x88C00A6)))
+        self.assertIsNone(ir_decoder.decode_ac_ir(build_lg_timings(0x8813149)))
+
+        # 3. End-to-end SmartIRClimate feedback with 4-speed LG2 custom codebook
+        # (cool/mid uses 0x9, fan_only/mid uses 0x2)
+        to_b64 = lambda timings: base64.b64encode(bytes(smartir.Helper.lirc2broadlink(timings))).decode("ascii")
+        lg_val = lambda m_nib, temp_c, f_nib: (
+            (0x880 << 16)
+            | ((m_nib & 0xF) << 12)
+            | (((temp_c - 15) & 0xF) << 8)
+            | ((f_nib & 0xF) << 4)
+            | ((0 + m_nib + (temp_c - 15) + f_nib) & 0xF)
+        )
+        lg_profile_90003 = {
+            "manufacturer": "LG",
+            "supportedModels": ["Dual Inverter Test"],
+            "supportedController": "Broadlink",
+            "commandsEncoding": "Base64",
+            "minTemperature": 16,
+            "maxTemperature": 30,
+            "precision": 1,
+            "operationModes": ["cool", "dry", "fan_only"],
+            "fanModes": ["auto", "low", "mid", "high"],
+            "commands": {
+                "off": to_b64(build_lg_timings(0x88C0051)),
+                "cool": {
+                    fan: {str(t): to_b64(build_lg_timings(lg_val(8, t, fn))) for t in range(16, 31)}
+                    for fan, fn in (("auto", 5), ("low", 0), ("mid", 9), ("high", 4))
+                },
+                "dry": {
+                    "auto": {str(t): to_b64(build_lg_timings(0x880999B)) for t in range(16, 31)}
+                },
+                "fan_only": {
+                    fan: to_b64(build_lg_timings(lg_val(0xA, 18, fn)))
+                    for fan, fn in (("auto", 5), ("low", 0), ("mid", 2), ("high", 4))
+                },
+            },
+        }
+        signed = lambda seq: [v if i % 2 == 0 else -v for i, v in enumerate(seq)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_dir = Path(tmp) / "codes"
+            (custom_dir / "climate").mkdir(parents=True)
+            (custom_dir / "climate" / "90003.json").write_text(json.dumps(lg_profile_90003), encoding="utf-8")
+
+            with patch.object(loader, "CUSTOM_CODES_DIR", custom_dir):
+                prof_90003 = ir_profile.compile_legacy_profile(tmp, 90003)
+                self.assertEqual(prof_90003["protocols"], frozenset({"LG-28"}))
+                self.assertIsNone(prof_90003["auto_decoder"])
+
+                async def run_lg_climate():
+                    hass = _FakeHass(ROOT)
+                    topic = "zigbee2mqtt/0xlg90003"
+                    ent = climate_mod.SmartIRClimate(
+                        hass,
+                        {
+                            "name": "LG90003",
+                            "device_code": 90003,
+                            "controller_data": topic,
+                            "delay": 0,
+                            "mqtt": False,
+                            "unique_id": "lg90003",
+                            "rx_profile": prof_90003,
+                            "feedback_mode": "protocol",
+                            "tx_guard": 0.0,
+                            "stop_wait": 0.0,
+                            "rearm_delay": 0.0,
+                        },
+                        prof_90003["data"],
+                    )
+                    await ent.async_added_to_hass()
+                    self.assertEqual(ent.extra_state_attributes["smartir_feedback_protocols"], ["LG-28"])
+
+                    ts = int(time.time() * 1000) + 100
+                    steps = (
+                        (0x880899A, ("cool", 24.0, "mid")),
+                        (0x8808A02, ("cool", 25.0, "low")),
+                        (0x8808743, ("cool", 22.0, "high")),
+                        (0x880A32F, ("fan_only", None, "mid")),
+                        (0x880999B, ("dry", 24.0, "auto")),
+                        (0x88C0051, ("off", 24.0, "auto")),
+                    )
+                    for idx, (raw_val, exp_state) in enumerate(steps):
+                        frame = build_lg_timings(raw_val)
+                        for cb in tuple(mqtt_mod.subs.get(topic, ())):
+                            cb(NS(topic=topic, retain=False, payload=json.dumps({
+                                "learned_ir_timings": {"modulation": 38000, "timestamp": ts + idx * 100, "timings": signed(frame)}
+                            })))
+                        self.assertEqual(
+                            (ent.hvac_mode, ent.target_temperature, ent.fan_mode),
+                            exp_state,
+                            f"0x{raw_val:07X}",
+                        )
+                    await ent.async_will_remove_from_hass()
+
+                asyncio.run(run_lg_climate())
+
     def test_samsung_3sec_matching_and_custom_priority(self):
         import base64
 
@@ -2139,6 +2300,171 @@ class SmartIRBundleTests(unittest.TestCase):
         self.assertEqual(report_1602["active_decoder"], "auto_inferred")
         self.assertTrue(report_1602["auto_decoder_summary"]["factored"])
         self.assertEqual(report_1602["auto_roundtrip"]["accuracy"], 1.0)
+
+    def test_broadlink_lut_and_matching_cache_invalidation(self):
+        import base64
+
+        _install_stubs()
+        b2t = importlib.import_module("custom_components.smartir.broadlink2tuya")
+        loader = importlib.import_module("custom_components.smartir.codes_loader")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+
+        # 1. LUT decode_broadlink_bytes matches get_raw_from_broadlink across bundled packets + extended pulse
+        for code in (1000, 1026, 1688, 1064):
+            src = json.loads(loader.load_codebook_text("climate", code))
+            for _, _, b64 in ir_profile._codebook_leaves(src["commands"]):
+                if not isinstance(b64, str):
+                    continue
+                pkt = base64.b64decode(b64)
+                self.assertEqual(b2t.decode_broadlink_bytes(pkt), b2t.get_raw_from_broadlink(pkt.hex()))
+                break
+        ext_pkt = b"\x26\x00\x05\x00\x10\x00\x02\x20\x30"
+        self.assertEqual(b2t.decode_broadlink_bytes(ext_pkt), b2t.get_raw_from_broadlink(ext_pkt.hex()))
+
+        # 2. Cold vs warm matching identical & stat-based cache invalidates when custom file added/modified
+        ir_profile.clear_match_cache()
+        comp = ir_profile.compile_broadlink_codebook(1688)
+        m28 = next(r["timings_us"] for r in comp["candidate_references"] if r["number"] == "cool/auto/28")
+        cold_res = ir_profile.match_bundled_manufacturer("Mitsubishi Heavy", m28, limit=5)
+        warm_res = ir_profile.match_bundled_manufacturer("Mitsubishi Heavy", m28, limit=5)
+        self.assertEqual(cold_res, warm_res)
+        self.assertEqual(cold_res["candidates"][0]["device_code"], 1688)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_dir = Path(tmp) / "codes"
+            (custom_dir / "climate").mkdir(parents=True)
+            with patch.object(loader, "CUSTOM_CODES_DIR", custom_dir):
+                loader.clear_catalog_cache()
+                ir_profile.clear_match_cache()
+                cat1 = loader.list_climate_catalog()
+                self.assertFalse(any(c["device_code"] == 99123 for c in cat1))
+
+                custom_path = custom_dir / "climate" / "99123.json"
+                payload = json.loads(loader.load_codebook_text("climate", 1688))
+                payload["supportedModels"] = ["Custom-MHI-V1"]
+                custom_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                cat2 = loader.list_climate_catalog()
+                custom_entry = next((c for c in cat2 if c["device_code"] == 99123), None)
+                self.assertIsNotNone(custom_entry)
+                self.assertTrue(custom_entry["custom"])
+                res_custom = ir_profile.match_bundled_manufacturer("Mitsubishi Heavy", m28, limit=5)
+                self.assertEqual(res_custom["candidates"][0]["device_code"], 99123)
+
+                # Modify file on disk (different size & mtime) -> cache invalidates automatically
+                payload["supportedModels"] = ["Custom-MHI-V2-Updated"]
+                time.sleep(0.01)
+                custom_path.write_text(json.dumps(payload), encoding="utf-8")
+                cat3 = loader.list_climate_catalog()
+                updated = next(c for c in cat3 if c["device_code"] == 99123)
+                self.assertEqual(updated["models"], ("Custom-MHI-V2-Updated",))
+
+    def test_config_flow_progress_2step_and_vietnamese_translations(self):
+        _install_stubs()
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+
+        strings = json.loads((ROOT / "custom_components" / "smartir" / "strings.json").read_text(encoding="utf-8"))
+        en = json.loads((ROOT / "custom_components" / "smartir" / "translations" / "en.json").read_text(encoding="utf-8"))
+        vi = json.loads((ROOT / "custom_components" / "smartir" / "translations" / "vi.json").read_text(encoding="utf-8"))
+
+        def _key_shape(obj):
+            if isinstance(obj, dict):
+                return {k: _key_shape(v) for k, v in obj.items()}
+            return type(obj).__name__
+
+        self.assertEqual(_key_shape(strings), _key_shape(en))
+        self.assertEqual(_key_shape(strings), _key_shape(vi))
+        self.assertEqual(
+            set(strings["config"]["progress"]),
+            {"capturing_step1", "matching_step1", "capturing_step2", "matching_step2"},
+        )
+        self.assertEqual(
+            set(strings["selector"]),
+            {"feedback_mode", "capture_second_action", "review_action"},
+        )
+        self.assertNotIn("already exist", vi["config"]["abort"]["single_instance_allowed"])
+        self.assertNotIn("already configured", vi["config"]["abort"]["already_configured"])
+        self.assertNotIn("Controller topic cannot change", vi["options"]["error"]["invalid_profile_or_controller"])
+
+        prof_1688 = ir_profile.compile_legacy_profile(str(ROOT), 1688)
+        m28 = next(r["timings_us"] for r in prof_1688["candidate_references"] if r["number"] == "cool/auto/28")
+        m29 = next(r["timings_us"] for r in prof_1688["candidate_references"] if r["number"] == "cool/auto/29")
+        signed = lambda seq: [v if i % 2 == 0 else -v for i, v in enumerate(seq)]
+
+        async def scenario():
+            hass = _FakeHass(ROOT)
+            tasks = []
+            hass.async_create_task = lambda coro: (t := asyncio.create_task(coro), tasks.append(t))[0]
+
+            flow = cf.SmartIRConfigFlow()
+            flow.hass = hass
+            flow.flow_id = "flow_progress_test"
+            flow.async_show_progress = lambda **kw: {"type": "show_progress", **kw}
+            flow.async_show_progress_done = lambda **kw: {"type": "show_progress_done", **kw}
+
+            await flow.async_step_climate({"manufacturer": "Mitsubishi Heavy"})
+            # Wait for background warm-up task if scheduled
+            if tasks:
+                await asyncio.gather(*tasks)
+                tasks.clear()
+
+            # Error path in Step 1 progress
+            with patch.object(cf, "capture_profile", side_effect=TimeoutError("timeout")):
+                p1 = await flow.async_step_climate_capture({"controller_data": "zigbee2mqtt/0xprog"})
+                self.assertEqual(p1["type"], "show_progress")
+                self.assertEqual(p1["progress_action"], "capturing_step1")
+                await p1["progress_task"]
+                done_err1 = await flow.async_step_climate_capture_wait()
+                self.assertEqual(done_err1, {"type": "show_progress_done", "next_step_id": "climate_capture"})
+                retry_form = await flow.async_step_climate_capture()
+                self.assertEqual(retry_form["errors"]["base"], "capture_failed")
+
+            # Happy 2-phase Step 1 progress -> climate_capture_second shows top_match
+            with patch.object(cf, "capture_profile", return_value={"modulation": 38000, "timings": signed(m28), "timestamp": int(time.time() * 1000)}):
+                p1_cap = await flow.async_step_climate_capture({"controller_data": "zigbee2mqtt/0xprog"})
+                self.assertEqual(p1_cap["progress_action"], "capturing_step1")
+                await p1_cap["progress_task"]
+                p1_match = await flow.async_step_climate_capture_wait()
+                self.assertEqual(p1_match["type"], "show_progress")
+                self.assertEqual(p1_match["progress_action"], "matching_step1")
+                self.assertEqual(p1_match["description_placeholders"]["pulses"], str(len(m28)))
+                await p1_match["progress_task"]
+                done1 = await flow.async_step_climate_capture_wait()
+                self.assertEqual(done1, {"type": "show_progress_done", "next_step_id": "climate_capture_second"})
+
+            step2_form = await flow.async_step_climate_capture_second()
+            self.assertEqual(step2_form["step_id"], "climate_capture_second")
+            self.assertIn("#1688", step2_form["description_placeholders"]["top_match"])
+
+            # Error path in Step 2 progress
+            with patch.object(cf, "capture_profile", side_effect=TimeoutError("timeout")):
+                p2_err = await flow.async_step_climate_capture_second({"action": "capture_temp_up"})
+                self.assertEqual(p2_err["progress_action"], "capturing_step2")
+                await p2_err["progress_task"]
+                done_err2 = await flow.async_step_climate_capture_second_wait()
+                self.assertEqual(done_err2, {"type": "show_progress_done", "next_step_id": "climate_capture_second"})
+                step2_retry = await flow.async_step_climate_capture_second()
+                self.assertEqual(step2_retry["errors"]["base"], "capture_failed")
+
+            # Happy 2-phase Step 2 progress -> climate_code shows confirmed Δ+ top_match
+            with patch.object(cf, "capture_profile", return_value={"modulation": 38000, "timings": signed(m29), "timestamp": int(time.time() * 1000)}):
+                p2_cap = await flow.async_step_climate_capture_second({"action": "capture_temp_up"})
+                self.assertEqual(p2_cap["progress_action"], "capturing_step2")
+                await p2_cap["progress_task"]
+                p2_match = await flow.async_step_climate_capture_second_wait()
+                self.assertEqual(p2_match["type"], "show_progress")
+                self.assertEqual(p2_match["progress_action"], "matching_step2")
+                await p2_match["progress_task"]
+                done2 = await flow.async_step_climate_capture_second_wait()
+                self.assertEqual(done2, {"type": "show_progress_done", "next_step_id": "climate_code"})
+
+            code_form = await flow.async_step_climate_code()
+            self.assertEqual(code_form["step_id"], "climate_code")
+            self.assertIn("#1688", code_form["description_placeholders"]["top_match"])
+            self.assertIn("Δ+", code_form["description_placeholders"]["top_match"])
+
+        asyncio.run(scenario())
 
 
 class _FakeRespUpdate:

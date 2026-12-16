@@ -222,20 +222,46 @@ def _decode_mitsu_electric(sfs: list[list[int]]) -> dict | None:
     }
 
 
-def _decode_lg28(sfs: list[list[int]]) -> dict | None:
-    if len(sfs) != 1 or len(sfs[0]) < 57 or sfs[0][0] < 6000:
+def _decode_lg28(unsigned: list[int]) -> dict | None:
+    """Decode LG1 (~8.5/4.2ms) and LG2/Dual Inverter (~3.2/9.9ms) 28-bit AC frames."""
+    n = len(unsigned)
+    if n < 59:
         return None
-    val, nbits = _decode_msb_int(sfs[0], hdr_min=6000, space_thresh=1000)
-    if nbits != 28 or (val >> 20) != 0x88:
+    pos = 2 if (n >= 61 and unsigned[0] < 1200 and unsigned[1] >= 12000) else 0
+    rem = unsigned[pos:]
+    if len(rem) not in (59, 60):
+        return None
+    h0, h1 = rem[0], rem[1]
+    is_lg1 = 6000 <= h0 <= 10500 and 2800 <= h1 <= 5800
+    is_lg2 = 2200 <= h0 <= 4600 and 7800 <= h1 <= 11500
+    if not (is_lg1 or is_lg2):
+        return None
+    val = 0
+    for k in range(28):
+        val = (val << 1) | (1 if rem[2 + 2 * k + 1] > 1000 else 0)
+    if (val >> 20) != 0x88:
         return None
     checksum_ok = (sum((val >> shift) & 0xF for shift in (16, 12, 8, 4)) & 0xF) == (val & 0xF)
-    if ((val >> 16) & 0x0F) == 0x0C:
+    if (val >> 4) == 0x88C005:
         power, mode, temp, fan = "OFF", "off", None, None
-    else:
+    elif ((val >> 16) & 0x0F) == 0x00:
         power = "ON"
-        mode = {0: "cool", 1: "dry", 2: "fan_only", 3: "auto", 4: "heat"}.get((val >> 12) & 0x07, "unknown")
+        mode = {0: "cool", 1: "dry", 2: "fan_only", 3: "auto", 4: "heat", 6: "auto"}.get(
+            (val >> 12) & 0x07, "unknown"
+        )
         temp = None if mode == "fan_only" else float(15 + ((val >> 8) & 0x0F))
-        fan = {0: "low", 2: "mid", 4: "high", 5: "auto"}.get((val >> 4) & 0x07, f"0x{(val >> 4) & 0x07:X}")
+        fan_nibble = (val >> 4) & 0x0F
+        fan = {
+            0x0: "low",
+            0x1: "med-low (2)",
+            0x2: "mid",
+            0x4: "high",
+            0x5: "auto",
+            0x9: "med-low (2)",
+            0xA: "med-high (4)",
+        }.get(fan_nibble, f"0x{fan_nibble:X}")
+    else:
+        return None
     return {
         "brand": "LG",
         "protocol": "LG-28",
@@ -246,7 +272,7 @@ def _decode_lg28(sfs: list[list[int]]) -> dict | None:
         "fan": fan,
         "swing_v": None,
         "swing_h": None,
-        "extra": {},
+        "extra": {"variant": "LG2" if is_lg2 else "LG1"},
         "raw_hex": f"0x{val:07X}",
     }
 
@@ -419,13 +445,12 @@ DECODERS = (
     _decode_mhi88,
     _decode_daikin19,
     _decode_mitsu_electric,
-    _decode_lg28,
     _decode_gree64,
     _decode_midea48,
     _decode_toshiba72,
 )
 
-RAW_DECODERS = (_decode_samsung,)
+RAW_DECODERS = (_decode_lg28, _decode_samsung)
 
 
 def decode_ac_ir(timings: list) -> dict | None:

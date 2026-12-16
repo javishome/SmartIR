@@ -7,6 +7,7 @@ from struct import pack, unpack
 from math import ceil
 
 BRDLNK_UNIT = 269 / 8192
+_BYTE_TO_US = tuple(ceil(v / BRDLNK_UNIT) for v in range(256))
 
 # MAIN API
 def filter(raw_all):
@@ -151,28 +152,32 @@ def compress(out: io.FileIO, data: bytes, level=2):
 
 def decode_broadlink_bytes(packet: bytes) -> list[int]:
     """Decode raw Broadlink IR packet bytes directly into microsecond timings."""
-    if len(packet) < 4:
+    plen = len(packet)
+    if plen < 4:
         raise ValueError("Broadlink packet too short")
-    dec = []
-    unit = BRDLNK_UNIT
     length = packet[2] | (packet[3] << 8)
     end = length + 4
+    if end > plen:
+        raise ValueError("Truncated Broadlink IR payload")
+    dec = []
+    append = dec.append
+    lut = _BYTE_TO_US
+    unit = BRDLNK_UNIT
     i = 4
     while i < end:
-        if i >= len(packet):
-            raise ValueError("Truncated Broadlink IR payload")
         val = packet[i]
-        if val == 0:
-            if i + 1 >= len(packet):
+        if val:
+            append(lut[val])
+            i += 1
+        else:
+            if i + 1 >= plen:
                 raise ValueError("Truncated extended Broadlink pulse")
-            if i + 2 >= len(packet):
+            if i + 2 >= plen:
                 val = packet[i + 1]
             else:
                 val = (packet[i + 1] << 8) | packet[i + 2]
             i += 3
-        else:
-            i += 1
-        dec.append(ceil(val / unit))
+            append(ceil(val / unit))
     return dec
 
 
