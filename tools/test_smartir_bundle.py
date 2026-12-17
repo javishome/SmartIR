@@ -39,7 +39,13 @@ def _install_module(name: str, **attrs) -> ModuleType:
     return mod
 
 
-def _install_stubs(*, options_flow_has_config_entry: bool = True, ha_version: str = "2026.11.0"):
+def _install_stubs(
+    *,
+    options_flow_has_config_entry: bool = True,
+    ha_version: str = "2026.11.0",
+    has_event_state_changed_data: bool = True,
+    fan_has_turn_on_off: bool = True,
+):
     for key in list(sys.modules):
         if key == "custom_components" or key.startswith("custom_components."):
             del sys.modules[key]
@@ -259,7 +265,10 @@ def _install_stubs(*, options_flow_has_config_entry: bool = True, ha_version: st
 
     _install_module("homeassistant")
     _install_module("homeassistant.config_entries", ConfigFlow=Flow, OptionsFlow=OptionsFlow, ConfigEntry=object)
-    _install_module("homeassistant.core", callback=lambda fn: fn, HomeAssistant=object, Event=Event, EventStateChangedData=dict)
+    core_attrs = {"callback": lambda fn: fn, "HomeAssistant": object, "Event": Event}
+    if has_event_state_changed_data:
+        core_attrs["EventStateChangedData"] = dict
+    _install_module("homeassistant.core", **core_attrs)
     _install_module(
         "homeassistant.exceptions",
         HomeAssistantError=HAError,
@@ -317,7 +326,11 @@ def _install_stubs(*, options_flow_has_config_entry: bool = True, ha_version: st
         ATTR_HVAC_MODE="hvac_mode",
     )
 
-    f_feats = IntFlag("FanEntityFeature", {"SET_SPEED": 1, "TURN_OFF": 2, "TURN_ON": 4, "DIRECTION": 8, "OSCILLATE": 16})
+    fan_flags = {"SET_SPEED": 1, "DIRECTION": 8, "OSCILLATE": 16}
+    if fan_has_turn_on_off:
+        fan_flags["TURN_OFF"] = 2
+        fan_flags["TURN_ON"] = 4
+    f_feats = IntFlag("FanEntityFeature", fan_flags)
     _install_module(
         "homeassistant.components.fan",
         FanEntity=type("FanEntity", (Entity,), {}),
@@ -484,7 +497,7 @@ class SmartIRBundleTests(unittest.TestCase):
         self.assertNotIn("updater", manifest)
 
         hacs = json.loads((ROOT / "hacs.json").read_text(encoding="utf-8"))
-        self.assertEqual(hacs["homeassistant"], "2024.10.0")
+        self.assertEqual(hacs["homeassistant"], "2024.4.0")
         self.assertTrue(hacs["zip_release"])
         self.assertEqual(hacs["filename"], "smartir.zip")
         self.assertEqual(hacs["persistent_directory"], "codes")
@@ -3100,6 +3113,178 @@ class SmartIRBundleTests(unittest.TestCase):
                     ufo_schema[ufo_key].options,
                     [{"value": "zigbee2mqtt/0xb0e8e8fffe3b0dc6", "label": "Bộ IR UFO phòng khách (0xb0e8e8fffe3b0dc6)"}],
                 )
+
+        asyncio.run(scenario())
+
+    def test_ha_2024_4_4_compatibility_climate_fan_and_config_flow(self):
+        from collections import UserDict
+
+        _install_stubs(
+            options_flow_has_config_entry=False,
+            ha_version="2024.4.4",
+            has_event_state_changed_data=False,
+            fan_has_turn_on_off=False,
+        )
+        self.assertFalse(hasattr(sys.modules["homeassistant.core"], "EventStateChangedData"))
+        fan_const = sys.modules["homeassistant.components.fan"].FanEntityFeature
+        self.assertFalse(hasattr(fan_const, "TURN_ON"))
+        self.assertFalse(hasattr(fan_const, "TURN_OFF"))
+
+        smartir = importlib.import_module("custom_components.smartir")
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        fan_mod = importlib.import_module("custom_components.smartir.fan")
+        importlib.import_module("custom_components.smartir.light")
+        importlib.import_module("custom_components.smartir.media_player")
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        easyiot = importlib.import_module("custom_components.smartir.easyiot")
+        importlib.import_module("custom_components.smartir.zs06")
+
+        # HA 2024.4.4 DeviceEntry objects have no `model_id` attribute.
+        dev_items = UserDict({
+            "dev_zb": NS(
+                identifiers={("mqtt", "zigbee2mqtt_0x7cc6b6fffe464721")},
+                manufacturer="easyiot",
+                model="Infrared remote control equipped with local code library,",
+                name="0x7cc6b6fffe464721",
+                name_by_user=None,
+            ),
+            "dev_ufo": NS(
+                identifiers={("mqtt", "zigbee2mqtt_0xb0e8e8fffe3b0dc6")},
+                manufacturer="Tuya",
+                model="Universal smart IR remote control UFO-R4Z",
+                name="0xb0e8e8fffe3b0dc6",
+                name_by_user=None,
+            ),
+        })
+        ent_items = UserDict({})
+        dr_mod = _install_module("homeassistant.helpers.device_registry", async_get=lambda _h: NS(devices=dev_items))
+        er_mod = _install_module("homeassistant.helpers.entity_registry", async_get=lambda _h: NS(entities=ent_items))
+        sys.modules["homeassistant.helpers"].device_registry = dr_mod
+        sys.modules["homeassistant.helpers"].entity_registry = er_mod
+
+        fake_selector = NS(
+            SelectSelector=lambda cfg: cfg,
+            SelectSelectorConfig=lambda **kw: NS(**kw),
+            SelectSelectorMode=NS(DROPDOWN="dropdown"),
+        )
+
+        async def scenario():
+            easy_entry = NS(
+                entry_id="entry_easy_2024_4",
+                unique_id="zigbee2mqtt/0x7cc6b6fffe464721",
+                data={
+                    "kind": "climate",
+                    "name": "AC IR01",
+                    "controller_type": "easyiot",
+                    "device_code": 9999,
+                    "model": "054a",
+                    "manufacturer": "Panasonic",
+                    "controller_data": "zigbee2mqtt/0x7cc6b6fffe464721",
+                    "feedback_mode": "native",
+                    "delay": 0.5,
+                },
+                options={},
+            )
+            ufo_entry = NS(
+                entry_id="entry_ufo_2024_4",
+                unique_id="zigbee2mqtt/0xb0e8e8fffe3b0dc6",
+                data={
+                    "kind": "climate",
+                    "name": "AC UFO",
+                    "device_code": 1000,
+                    "controller_data": "zigbee2mqtt/0xb0e8e8fffe3b0dc6",
+                    "feedback_mode": "protocol",
+                },
+                options={},
+            )
+            hass = _FakeHass(ROOT, entries=[easy_entry, ufo_entry])
+
+            # 1. FanEntity works without FanEntityFeature.TURN_ON / TURN_OFF and without EventStateChangedData
+            fan_data = await smartir.Helper.load_device_json(hass, "fan", 1000)
+            fan_entity = fan_mod.SmartIRFan(
+                hass,
+                {"name": "Fan 2024.4", "device_code": 1000, "controller_data": "zigbee2mqtt/fan", "delay": 0.5, "mqtt": True},
+                fan_data,
+            )
+            self.assertTrue(fan_entity.supported_features & fan_const.SET_SPEED)
+            sent = []
+            fan_entity._controller = NS(send=lambda cmd: _collect(sent, cmd))
+            await fan_entity.async_turn_on()
+            self.assertEqual(len(sent), 1)
+            fan_entity._async_power_sensor_changed(
+                NS(data={"entity_id": "binary_sensor.p", "old_state": NS(state="off"), "new_state": NS(state="on")})
+            )
+            self.assertEqual(fan_entity.state, "on")
+
+            # 2. ClimateEntity works without EventStateChangedData
+            cli_data = await smartir.Helper.load_device_json(hass, "climate", 9999)
+            cli_entity = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "AC 2024.4",
+                    "device_code": 9999,
+                    "model": "054a",
+                    "controller_data": "zigbee2mqtt/0x7cc6b6fffe464721",
+                    "delay": 0.5,
+                    "mqtt": False,
+                },
+                cli_data,
+            )
+            cli_entity._async_temp_sensor_changed(NS(data={"new_state": NS(state="25.5")}))
+            self.assertEqual(cli_entity.current_temperature, 25.5)
+
+            # 3. Registry discovery without `model_id` works for ZB-IR01 & UFO-R4Z
+            disc = easyiot.discover_ir_controllers(hass)
+            self.assertEqual(disc["zigbee2mqtt/0x7cc6b6fffe464721"]["controller_type"], "easyiot")
+            self.assertEqual(disc["zigbee2mqtt/0xb0e8e8fffe3b0dc6"]["controller_type"], "zs06")
+
+            # 4. Config Flow (2-step picker) & Options Flow (self.handler fallback)
+            with patch.object(cf, "ha_selector", fake_selector):
+                flow = cf.SmartIRConfigFlow()
+                flow.hass = hass
+                menu = await flow.async_step_user()
+                self.assertEqual(menu["type"], "menu")
+                step1 = await flow.async_step_climate()
+                self.assertEqual(step1["step_id"], "climate")
+                step2 = await flow.async_step_climate({"controller_type": "easyiot"})
+                self.assertEqual(step2["step_id"], "climate_controller")
+                cap = await flow.async_step_climate_controller(
+                    {"controller_data": "zigbee2mqtt/0x7cc6b6fffe464722", "setup_mode": "match"}
+                )
+                self.assertEqual(cap["step_id"], "climate_capture")
+
+                opt_easy = cf.SmartIRConfigFlow.async_get_options_flow(easy_entry)
+                opt_easy.hass = hass
+                opt_easy.handler = easy_entry.entry_id
+                form_easy = await opt_easy.async_step_init()
+                self.assertEqual(form_easy["type"], "form")
+                saved_easy = await opt_easy.async_step_init(
+                    {
+                        "name": "AC IR01",
+                        "model": "054a",
+                        "controller_data": "zigbee2mqtt/0x7cc6b6fffe464721",
+                        "feedback_mode": "off",
+                        "delay": 0.5,
+                    }
+                )
+                self.assertEqual(saved_easy["type"], "create_entry")
+                self.assertEqual(saved_easy["data"]["feedback_mode"], "off")
+
+                opt_ufo = cf.SmartIRConfigFlow.async_get_options_flow(ufo_entry)
+                opt_ufo.hass = hass
+                opt_ufo.handler = ufo_entry.entry_id
+                form_ufo = await opt_ufo.async_step_init()
+                self.assertEqual(form_ufo["type"], "form")
+                saved_ufo = await opt_ufo.async_step_init(
+                    {
+                        "name": "AC UFO",
+                        "device_code": 1000,
+                        "controller_data": "zigbee2mqtt/0xb0e8e8fffe3b0dc6",
+                        "feedback_mode": "observe",
+                    }
+                )
+                self.assertEqual(saved_ufo["type"], "create_entry")
+                self.assertEqual(saved_ufo["data"]["feedback_mode"], "observe")
 
         asyncio.run(scenario())
 

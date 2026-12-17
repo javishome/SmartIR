@@ -11,7 +11,12 @@ from homeassistant.components.fan import (
     PLATFORM_SCHEMA, DIRECTION_REVERSE, DIRECTION_FORWARD)
 from homeassistant.const import (
     CONF_NAME, STATE_OFF, STATE_ON, STATE_UNKNOWN)
-from homeassistant.core import Event, EventStateChangedData, callback
+from typing import Any
+from homeassistant.core import Event, callback
+try:
+    from homeassistant.core import EventStateChangedData
+except ImportError:  # Home Assistant < 2024.5 (e.g. 2024.4.4)
+    EventStateChangedData = Any  # type: ignore[misc, assignment]
 from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -117,8 +122,8 @@ class SmartIRFan(FanEntity, RestoreEntity):
         self._oscillating = None
         self._support_flags = (
             FanEntityFeature.SET_SPEED
-            | FanEntityFeature.TURN_OFF
-            | FanEntityFeature.TURN_ON)
+            | getattr(FanEntityFeature, "TURN_OFF", 0)
+            | getattr(FanEntityFeature, "TURN_ON", 0))
 
         if (DIRECTION_REVERSE in self._commands and \
             DIRECTION_FORWARD in self._commands):

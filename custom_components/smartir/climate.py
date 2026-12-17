@@ -12,7 +12,12 @@ from homeassistant.components.climate.const import (ClimateEntityFeature, HVACMo
 from homeassistant.const import (
     CONF_NAME, STATE_ON, STATE_OFF, STATE_UNKNOWN, STATE_UNAVAILABLE, ATTR_TEMPERATURE,
     PRECISION_TENTHS, PRECISION_HALVES, PRECISION_WHOLE)
-from homeassistant.core import Event, EventStateChangedData, callback
+from typing import Any
+from homeassistant.core import Event, callback
+try:
+    from homeassistant.core import EventStateChangedData
+except ImportError:  # Home Assistant < 2024.5 (e.g. 2024.4.4)
+    EventStateChangedData = Any  # type: ignore[misc, assignment]
 from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
