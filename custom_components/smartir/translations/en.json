@@ -5,7 +5,7 @@
       "user": {
         "title": "SmartIR",
         "menu_options": {
-          "climate": "UFO-R4Z climate (experimental)",
+          "climate": "Air conditioner (UFO-R4Z / ZB-IR01)",
           "updater": "Existing updater settings"
         }
       },
@@ -17,17 +17,33 @@
         }
       },
       "climate": {
+        "title": "Select IR controller type",
+        "description": "Choose the type of Zigbee2MQTT IR controller you want to set up. SmartIR will automatically find matching devices in the next step.",
+        "data": {
+          "controller_type": "IR controller type"
+        }
+      },
+      "climate_controller": {
+        "title": "Select {controller_label} device",
+        "description": "Found {found_count} {controller_label} device(s) in Zigbee2MQTT. Select your IR controller below (or type an MQTT base topic manually if not listed).",
+        "data": {
+          "controller_data": "IR controller (Zigbee2MQTT)",
+          "setup_mode": "Setup method"
+        }
+      },
+      "climate_brand": {
         "title": "Choose air-conditioner brand",
         "data": {
           "manufacturer": "Brand"
         }
       },
       "climate_capture": {
-        "title": "Identify {manufacturer} remote (Step 1/2)",
-        "description": "1) Set your {manufacturer} remote to Cool 24–25°C (Auto/Low fan). If it is currently OFF, get ready to press ON; if it is already ON at Cool, get ready to press Temp -. Avoid OFF, Swing, Timer, or Eco.\n2) Hold the remote 0.5–1.5 m from the UFO-R4Z.\n3) Click Submit, then press that button once within 30 seconds.",
+        "title": "Identify {manufacturer} remote",
+        "description": "Point your physical remote toward the IR controller and press ON/OFF (or Temp - for UFO-R4Z Cool 24–25°C) within 30 seconds after clicking Submit.",
         "data": {
           "controller_data": "MQTT base topic (without /set)",
-          "remote_model": "Remote or air-conditioner model (optional)"
+          "remote_model": "Remote or air-conditioner model (optional)",
+          "action": "Action"
         }
       },
       "climate_capture_second": {
@@ -39,19 +55,19 @@
       },
       "climate_code": {
         "title": "Choose library code",
-        "description": "{manufacturer}: captured {captures} frame(s) ({pulses} pulses; status: {matching}).\nTop match: {top_match}\nCodes marked ★ are ranked best (% match; Δ+ = Temp + confirmed); all other codes for this brand are listed below.",
+        "description": "{manufacturer}: captured {captures} frame(s) ({pulses}; status: {matching}).\nTop match: {top_match}\nCodes marked ★ are ranked best; all other codes for this brand are listed below.",
         "data": {
           "device_code": "Model / library code"
         }
       },
       "climate_review": {
         "title": "Review and test",
-        "description": "Feedback auto-syncs from your physical remote by default; advanced timing knobs live under Configure after saving. Optional: test sends one real IR command, or capture twice to save a verified overlay. {tested}",
+        "description": "Remote feedback is enabled by default. Optional: send a test IR command to verify your air conditioner responds before saving. {tested}",
         "data": {
           "name": "Name",
           "controller_data": "MQTT base topic (without /set)",
           "feedback_mode": "Remote feedback mode",
-          "action": "Action: test, capture reference/holdout, or save"
+          "action": "Action"
         }
       }
     },
@@ -59,10 +75,14 @@
       "capturing_step1": "Listening for {manufacturer} remote on UFO-R4Z... Press the button once within 30 seconds.",
       "matching_step1": "Captured {pulses} pulses — decoding and matching against {manufacturer} library...",
       "capturing_step2": "Listening for Temp + on {manufacturer} remote via UFO-R4Z... Press Temp + once within 30 seconds.",
-      "matching_step2": "Captured {pulses} pulses — verifying Temp + step against {manufacturer} library..."
+      "matching_step2": "Captured {pulses} pulses — verifying Temp + step against {manufacturer} library...",
+      "matching_easyiot": "ZB-IR01 matching active... Point your AC remote at the ZB-IR01 and press ON/OFF within 30 seconds."
     },
     "error": {
-      "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for an RX-only profile. Options cannot change the controller topic.",
+      "invalid_profile_or_controller": "Invalid/missing profile or kfid, duplicate controller, or feedback disabled for an RX-only profile. Options cannot change the controller topic.",
+      "controller_used_by_yaml": "This IR controller MQTT topic is already used by a YAML SmartIR climate entity. Remove or comment out the YAML configuration and restart Home Assistant before setting it up here to avoid kfid/feedback conflicts.",
+      "controller_type_unknown": "Could not auto-detect controller type for this MQTT topic. Please choose UFO-R4Z or Easyiot ZB-IR01 manually.",
+      "easyiot_match_failed": "ZB-IR01 did not recognize the remote code (timeout or unsupported remote). Try again or choose the brand manually.",
       "test_failed": "The test command was not sent. Check the MQTT topic/controller and try again.",
       "capture_failed": "No fresh remote capture arrived in time. Check the controller topic, then try again.",
       "test_required": "First send a test command, then capture the exact same state from the physical remote.",
@@ -82,8 +102,10 @@
         "data": {
           "name": "Name",
           "device_code": "External profile number",
+          "model": "ZB-IR01 AC code (hex kfid)",
           "controller_data": "MQTT base topic (without /set)",
           "feedback_mode": "Remote feedback mode",
+          "delay": "Command delay (seconds)",
           "tx_guard": "Experimental post-TX guard (seconds)",
           "stop_wait": "Experimental STOP delay (seconds)",
           "rearm_delay": "Re-arm delay after RX (seconds)",
@@ -95,17 +117,38 @@
       }
     },
     "error": {
-      "invalid_profile_or_controller": "Invalid/missing profile, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change."
+      "invalid_profile_or_controller": "Invalid/missing profile or kfid, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change.",
+      "controller_used_by_yaml": "This IR controller MQTT topic is also used by a YAML SmartIR climate entity. Remove or comment out the YAML configuration and restart Home Assistant to avoid kfid/feedback conflicts."
     }
   },
   "selector": {
+    "controller_type": {
+      "options": {
+        "auto": "Auto-detect from Zigbee2MQTT (Recommended)",
+        "zs06": "UFO-R4Z / ZS06 (SmartIR 2-way)",
+        "easyiot": "Easyiot ZB-IR01 (Built-in library + native feedback)"
+      }
+    },
+    "setup_mode": {
+      "options": {
+        "match": "Quick setup with physical remote (Recommended)",
+        "manual": "Choose brand manually"
+      }
+    },
+    "easyiot_capture_action": {
+      "options": {
+        "match": "Start remote matching (29s)",
+        "manual": "Skip matching and choose brand manually"
+      }
+    },
     "feedback_mode": {
       "options": {
         "protocol": "Auto sync from remote (Recommended)",
         "verified": "Verified learned states only",
         "observe": "Observe / diagnostic only (no state change)",
         "off": "Off (HA control only)",
-        "candidate": "Candidate (legacy diagnostic)"
+        "candidate": "Candidate (legacy diagnostic)",
+        "native": "Native ZB-IR01 remote feedback (Recommended)"
       }
     },
     "capture_second_action": {
@@ -123,6 +166,7 @@
         "test_off": "Test OFF",
         "capture_reference": "Capture the remote once for the tested state",
         "capture_holdout": "Capture the same remote state a second time",
+        "change_code": "Try another code for this brand",
         "save": "Save climate"
       }
     }

@@ -1,5 +1,6 @@
 import asyncio
 import aiofiles
+from datetime import datetime, timezone
 import json
 import logging
 import os.path
@@ -15,12 +16,24 @@ from homeassistant.core import Event, EventStateChangedData, callback
 from homeassistant.helpers.event import async_track_state_change_event
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.restore_state import RestoreEntity
-from . import Helper
+from . import Helper, YAML_CLIMATE_CONTROLLERS_KEY
 from .ir_decoder import HALF_DEGREE_PROTOCOLS
 from .ir_profile import CONTROLLER as ZS06_CONTROLLER
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.const import UnitOfTemperature
 from .controller import get_controller
+from .easyiot import (
+    CONTROLLER_TYPE_EASYIOT,
+    EASYIOT_CLIMATE_DEVICE_CODE,
+    build_create_ac_command,
+    build_feedback_enable_command,
+    build_sync_state_command,
+    normalize_base_topic,
+    normalize_kfid_hex,
+    parse_response_frames,
+    publish_topic,
+)
+from homeassistant.components import mqtt
 from homeassistant.components.mqtt import async_subscribe
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,70 +83,58 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
 })
 
 async def set_controller(self):
-    """Set controller with given device code."""
-    
-    def create_command(command_str):
-        output = [int(command_str[i:i + 2], 16) for i in range(0, len(command_str), 2)]
-        checksum = zigbeeUartFrameCalcXOR(output)
-        command_str += f"{checksum:02x}"
-        return {"send_command": command_str}
-
-    def zigbeeUartFrameCalcXOR(msg):
-        xor_result = 0
-        for byte in msg:
-            xor_result ^= byte
-        return xor_result
-
+    """Set controller with given device code and feedback mode."""
     try:
-        base_command = "8001" + self._model + "00"
-        enable_feedback_command = "8201000000"
-        command_list = [create_command(base_command), create_command(enable_feedback_command)]
+        wait_for_mqtt = getattr(mqtt, "async_wait_for_mqtt_client", None)
+        if callable(wait_for_mqtt):
+            if not await wait_for_mqtt(self.hass):
+                _LOGGER.warning(
+                    "MQTT client is not ready yet; skipping Easyiot controller init for %s",
+                    self._publish_topic,
+                )
+                return
+        command_list = []
+        if self._model:
+            command_list.append({"send_command": build_create_ac_command(self._model)})
+        command_list.append({"send_command": build_feedback_enable_command(self._feedback)})
 
         for command in command_list:
-            service_data = {
-                'topic': self._controller_data,
-                'payload': json.dumps(command)
-            }
-            await self.hass.services.async_call('mqtt', 'publish', service_data)
-            await asyncio.sleep(self._delay)
+            await mqtt.async_publish(
+                self.hass,
+                self._publish_topic,
+                json.dumps(command),
+                qos=0,
+                retain=False,
+            )
+            if self._delay > 0:
+                await asyncio.sleep(self._delay)
     except Exception as e:
         _LOGGER.error(f"Error setting controller: {e}")
 
 
 async def set_feedback(self, power=None, mode=None, temp=None, fan=None):
     """Set feedback based on power, mode, temperature, and fan speed."""
-
-    def create_command(prefix, value):
-        command_str = f"8f01{prefix}{value}00"
-        output = [int(command_str[i:i + 2], 16) for i in range(0, len(command_str), 2)]
-        checksum = zigbeeUartFrameCalcXOR(output)
-        command_str += f"{checksum:02x}"
-        return {"send_command": command_str}
-
-    def zigbeeUartFrameCalcXOR(msg):
-        xor_result = 0
-        for byte in msg:
-            xor_result ^= byte
-        return xor_result
-
     try:
         command_list = []
         if power is not None:
-            command_list.append(create_command("00", power))
+            command_list.append({"send_command": build_sync_state_command(0x00, int(power, 16))})
         if mode is not None:
-            command_list.append(create_command("01", mode))
+            command_list.append({"send_command": build_sync_state_command(0x01, int(mode, 16))})
         if temp is not None:
-            command_list.append(create_command("02", temp))
+            command_list.append({"send_command": build_sync_state_command(0x02, int(temp, 16))})
         if fan is not None:
-            command_list.append(create_command("04", fan))
+            command_list.append({"send_command": build_sync_state_command(0x04, int(fan, 16))})
 
         for command in command_list:
-            service_data = {
-                'topic': self._controller_data,
-                'payload': json.dumps(command)
-            }
-            await self.hass.services.async_call('mqtt', 'publish', service_data)
-            await asyncio.sleep(self._delay)
+            await mqtt.async_publish(
+                self.hass,
+                self._publish_topic,
+                json.dumps(command),
+                qos=0,
+                retain=False,
+            )
+            if self._delay > 0:
+                await asyncio.sleep(self._delay)
     except Exception as e:
         _LOGGER.error(f"Error setting feedback: {e}")
 
@@ -148,17 +149,29 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
     if device_data is None:
         return
 
+    yaml_config = {**config, "_from_yaml": True}
     async_add_entities([SmartIRClimate(
-        hass, config, device_data
+        hass, yaml_config, device_data
     )])
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     config = {**entry.data, **entry.options}
-    profile = hass.data["smartir"][entry.entry_id]
+    stored = hass.data["smartir"][entry.entry_id]
+    if isinstance(stored, dict) and stored.get("controller_type") == CONTROLLER_TYPE_EASYIOT:
+        entity_cfg = {
+            CONF_DELAY: DEFAULT_DELAY,
+            CONF_MQTT: False,
+            **config,
+            CONF_UNIQUE_ID: entry.entry_id,
+            CONF_DEVICE_CODE: config.get(CONF_DEVICE_CODE, EASYIOT_CLIMATE_DEVICE_CODE),
+            "rx_profile": None,
+        }
+        async_add_entities([SmartIRClimate(hass, entity_cfg, stored["data"])])
+        return
     config = {CONF_DELAY: DEFAULT_DELAY, CONF_MQTT: False, **config,
-              CONF_UNIQUE_ID: entry.entry_id, "rx_profile": profile}
-    async_add_entities([SmartIRClimate(hass, config, profile["data"])])
+              CONF_UNIQUE_ID: entry.entry_id, "rx_profile": stored}
+    async_add_entities([SmartIRClimate(hass, config, stored["data"])])
 
 
 class SmartIRClimate(ClimateEntity, RestoreEntity):
@@ -169,6 +182,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             f"SmartIRClimate init started for device {config.get(CONF_NAME)} supported models {device_data['supportedModels']}")
         self.hass = hass
         self._rx_profile = config.get("rx_profile")
+        self._from_yaml = bool(config.get("_from_yaml", False))
+        self._registered_yaml_topic = None
         self._legacy_profile = bool(self._rx_profile and self._rx_profile.get("legacy"))
         if self._rx_profile:
             self._attr_should_poll = False
@@ -187,14 +202,22 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         self._name = config.get(CONF_NAME)
         self._device_code = config.get(CONF_DEVICE_CODE)
         self._controller_data = config.get(CONF_CONTROLLER_DATA)
-        self._topic = '/'.join(self._controller_data.split('/')[:-1])
+        if isinstance(self._controller_data, str) and self._controller_data.endswith("/set"):
+            self._topic = self._controller_data[:-4]
+            self._publish_topic = self._controller_data
+        elif isinstance(self._controller_data, str):
+            self._topic = self._controller_data
+            self._publish_topic = publish_topic(self._controller_data) if self._controller_data else ""
+        else:
+            self._topic = self._controller_data
+            self._publish_topic = self._controller_data
         self._delay = config.get(CONF_DELAY)
         self._mqtt = config.get(CONF_MQTT)
         self._temperature_sensor = config.get(CONF_TEMPERATURE_SENSOR)
         self._humidity_sensor = config.get(CONF_HUMIDITY_SENSOR)
         self._power_sensor = config.get(CONF_POWER_SENSOR)
         self._power_sensor_restore_state = config.get(CONF_POWER_SENSOR_RESTORE_STATE)
-        self._manufacturer = device_data['manufacturer']
+        self._manufacturer = config.get("manufacturer") or device_data['manufacturer']
         self._supported_models = device_data['supportedModels']
         if self._rx_profile:
             self._supported_controller = ZS06_CONTROLLER
@@ -202,6 +225,15 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             self._supported_controller = "MQTT"
         else:
             self._supported_controller = device_data['supportedController']
+        if self._supported_controller == EASYIOT_CONTROLLER:
+            if "feedback_mode" not in config and "feedback" not in config:
+                self._feedback_mode = "native"
+                self._feedback = True
+            elif "feedback_mode" in config:
+                self._feedback_mode = config["feedback_mode"]
+                self._feedback = self._feedback_mode != "off"
+            if self._model:
+                self._model = normalize_kfid_hex(str(self._model))
         self._commands_encoding = "RawTimings" if self._rx_profile else device_data['commandsEncoding']
         self._min_temperature = device_data['minTemperature']
         self._max_temperature = device_data['maxTemperature']
@@ -299,7 +331,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         # If controller is EAYIOT, then
         if self._supported_controller == EASYIOT_CONTROLLER:
             await set_controller(self)
-            await self.async_subscribe_topics()
+            if self._feedback:
+                await self.async_subscribe_topics()
 
     async def async_subscribe_topics(self):
         """Subscribe to MQTT topics."""
@@ -311,49 +344,57 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         ))
 
     async def async_received_message(self, msg):
-        """Handle messages received on zigbee2mqtt/0xf4b3b1fffe45fda8/set topic."""
-        # Check if the message topic matches the expected topic
+        """Handle messages received on ZB-IR01 MQTT base topic."""
+        if getattr(msg, "retain", False) or not self._feedback:
+            return
         if msg.topic != self._topic or not msg.payload:
             return
         try:
             payload_dict = json.loads(msg.payload)
+            if not isinstance(payload_dict, dict):
+                return
             last_received_command = payload_dict.get("last_received_command")
             if not last_received_command:
                 return
 
-            separated_list = [last_received_command[i:i + 2] for i in range(0, len(last_received_command), 2)]
-            if len(separated_list) >= 5 and separated_list[0] == "08":
-                switch_index = int(separated_list[1], 16)
-                mode_index = int(separated_list[2], 16)
-                speed_index = int(separated_list[4], 16)
-                temperature_index = int(separated_list[3], 16)
-                power = md = temp = fan = None
-                if 0 <= switch_index < len(switch):
-                    power = separated_list[1]
-                    if switch[switch_index].lower() == 'off':
-                        self._hvac_mode = switch[switch_index]
-                if 0 <= mode_index < len(mode):
-                    if (power is not None):
-                        if (switch[switch_index].lower() != 'off'):
-                            self._hvac_mode = mode[mode_index]
-                            self._last_on_operation = mode[mode_index]
-                            md = separated_list[2]
-                if 0 <= temperature_index < len(temperature):
-                    if (power is not None):
-                        if (switch[switch_index].lower() != 'off'):
-                            self._target_temperature = round(float(temperature[temperature_index]))
-                            temp = separated_list[3]
-                if 0 <= speed_index < len(speed):
-                    if (power is not None):
-                        if (switch[switch_index].lower() != 'off'):
-                            self._current_fan_mode = speed[speed_index]
-                            fan = separated_list[4]
-                # await self.async_update_ha_state()
-                self.async_write_ha_state()
-                await set_feedback(self, power, md, temp, fan)
+            ac_frames = [
+                frame
+                for frame in parse_response_frames(last_received_command)
+                if frame["type"] == "ac_status"
+            ]
+            if not ac_frames:
+                return
+            parsed = ac_frames[-1]
 
-        except json.JSONDecodeError:
-            # Log the error as a warning or ignore the message
+            separated_list = [parsed["raw"][i:i + 2] for i in range(0, len(parsed["raw"]), 2)]
+            switch_index = parsed["power_idx"]
+            mode_index = parsed["mode_idx"]
+            temperature_index = parsed["temp_idx"]
+            speed_index = parsed["fan_idx"]
+            power = md = temp = fan = None
+            if 0 <= switch_index < len(switch):
+                power = separated_list[1]
+                if switch[switch_index].lower() == 'off':
+                    self._hvac_mode = switch[switch_index]
+            if 0 <= mode_index < len(mode):
+                if power is not None and switch[switch_index].lower() != 'off':
+                    self._hvac_mode = mode[mode_index]
+                    self._last_on_operation = mode[mode_index]
+                    md = separated_list[2]
+            if 0 <= temperature_index < len(temperature):
+                if power is not None and switch[switch_index].lower() != 'off':
+                    self._target_temperature = round(float(temperature[temperature_index]))
+                    temp = separated_list[3]
+            if 0 <= speed_index < len(speed):
+                if power is not None and switch[switch_index].lower() != 'off':
+                    self._current_fan_mode = speed[speed_index]
+                    fan = separated_list[4]
+            self._state_source = "remote_rx"
+            self._last_rx = datetime.now(timezone.utc).isoformat()
+            self.async_write_ha_state()
+            await set_feedback(self, power, md, temp, fan)
+
+        except (json.JSONDecodeError, TypeError, ValueError):
             _LOGGER.warning("Invalid JSON payload received: %s", msg.payload)
 
     async def async_added_to_hass(self):
@@ -411,7 +452,27 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
         await self.async_initialize_controller()
 
+        if self._from_yaml and isinstance(self._controller_data, str):
+            try:
+                yaml_topic = normalize_base_topic(self._controller_data)
+            except ValueError:
+                yaml_topic = None
+            if yaml_topic:
+                self._registered_yaml_topic = yaml_topic
+                self.hass.data.setdefault(YAML_CLIMATE_CONTROLLERS_KEY, {}).setdefault(
+                    yaml_topic, {}
+                )[id(self)] = self
+
     async def async_will_remove_from_hass(self):
+        if self._registered_yaml_topic:
+            yaml_map = self.hass.data.get(YAML_CLIMATE_CONTROLLERS_KEY)
+            if isinstance(yaml_map, dict):
+                holders = yaml_map.get(self._registered_yaml_topic)
+                if isinstance(holders, dict):
+                    holders.pop(id(self), None)
+                    if not holders:
+                        yaml_map.pop(self._registered_yaml_topic, None)
+            self._registered_yaml_topic = None
         if self._rx_profile and self._controller is not None:
             entities = self.hass.data.get("smartir_zs06_entities", {})
             if self.entity_id and entities.get(self.entity_id) is self._controller:
@@ -712,6 +773,12 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                if self._rx_profile and self._last_feedback else {}),
             **({'last_target_temperature': self._target_temperature}
                if self._rx_profile and self._hvac_mode == HVACMode.FAN_ONLY else {}),
+            **({'controller_type': CONTROLLER_TYPE_EASYIOT,
+                'model': self._model,
+                'feedback_mode': self._feedback_mode,
+                'state_source': self._state_source,
+                'last_rx_at': self._last_rx}
+               if self._supported_controller == EASYIOT_CONTROLLER else {}),
             'last_on_operation': self._last_on_operation,
             'device_code': self._device_code,
             'manufacturer': self._manufacturer,

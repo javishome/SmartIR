@@ -1,27 +1,88 @@
 """Keep the updater entry; add one UI-configured climate per IR controller."""
 import asyncio
 from functools import partial
+import logging
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
-from . import DOMAIN, CONF_CHECK_UPDATES, CONF_UPDATE_BRANCH, DEFAULT_BRANCH, UPDATE_BRANCHES
+from . import (
+    DOMAIN,
+    CONF_CHECK_UPDATES,
+    CONF_UPDATE_BRANCH,
+    DEFAULT_BRANCH,
+    UPDATE_BRANCHES,
+    YAML_CLIMATE_CONTROLLERS_KEY,
+)
+from .easyiot import (
+    CONTROLLER_TYPE_EASYIOT,
+    CONTROLLER_TYPE_ZS06,
+    EASYIOT_CLIMATE_DEVICE_CODE,
+    async_discover_ir_controllers,
+    async_match_ac,
+    async_test_ac_command,
+    detect_controller_type,
+    discover_ir_controllers,
+    format_controller_label,
+    list_easyiot_brand_codes,
+    list_easyiot_brands,
+    lookup_kfid,
+    normalize_base_topic,
+    normalize_kfid_hex,
+)
 from .ir_profile import (bundled_catalog, load_profile, match_bundled_manufacturer,
                          profile_test_reference, signed_timings, verify_labeled_holdout,
                          warm_manufacturer_match_cache, write_verified_overlay)
-from .zs06 import ZS06Controller, validate_topic
+from .zs06 import ZS06Controller
 
 try:
     from homeassistant.helpers import selector as ha_selector
 except ImportError:
     ha_selector = None
 
+_LOGGER = logging.getLogger(__name__)
+
+
+class ControllerUsedByYamlError(ValueError):
+    """Raised when an MQTT controller topic is already used by a YAML SmartIR climate entity."""
+
+CONTROLLER_TYPE_LABELS = {
+    "auto": "Auto-detect from Zigbee2MQTT (Recommended)",
+    "zs06": "UFO-R4Z / ZS06 (SmartIR 2-way)",
+    "easyiot": "Easyiot ZB-IR01 (Built-in library + native feedback)",
+}
+
+SELECTABLE_CONTROLLER_TYPE_LABELS = {
+    CONTROLLER_TYPE_ZS06: CONTROLLER_TYPE_LABELS[CONTROLLER_TYPE_ZS06],
+    CONTROLLER_TYPE_EASYIOT: CONTROLLER_TYPE_LABELS[CONTROLLER_TYPE_EASYIOT],
+}
+
+SETUP_MODE_LABELS = {
+    "match": "Quick setup with physical remote (Recommended)",
+    "manual": "Choose brand manually",
+}
+
+EASYIOT_CAPTURE_ACTIONS = {
+    "match": "Start remote matching (29s)",
+    "manual": "Skip matching and choose brand manually",
+}
+
 FEEDBACK_MODE_LABELS = {
     "protocol": "Auto sync from remote (Recommended)",
     "verified": "Verified learned states only",
     "observe": "Observe / diagnostic only (no state change)",
     "off": "Off (HA control only)",
+    "native": "Native ZB-IR01 remote feedback (Recommended)",
+}
+
+ZS06_FEEDBACK_MODE_LABELS = {
+    key: label for key, label in FEEDBACK_MODE_LABELS.items() if key != "native"
+}
+
+EASYIOT_FEEDBACK_MODE_LABELS = {
+    "native": FEEDBACK_MODE_LABELS["native"],
+    "off": FEEDBACK_MODE_LABELS["off"],
 }
 
 CAPTURE_SECOND_ACTIONS = {
@@ -40,6 +101,15 @@ REVIEW_ACTIONS = {
     "save": "Save climate",
 }
 
+EASYIOT_REVIEW_ACTIONS = {
+    "test_on": REVIEW_ACTIONS["test_on"],
+    "test_lower": REVIEW_ACTIONS["test_lower"],
+    "test_higher": REVIEW_ACTIONS["test_higher"],
+    "test_off": REVIEW_ACTIONS["test_off"],
+    "change_code": "Try another code for this brand",
+    "save": REVIEW_ACTIONS["save"],
+}
+
 
 def _translated_select(options, fallback_labels, translation_key):
     if getattr(ha_selector, "SelectSelector", None) is not None:
@@ -54,13 +124,19 @@ def _translated_select(options, fallback_labels, translation_key):
 
 
 def _feedback_mode_selector(include_candidate=False):
-    options = list(FEEDBACK_MODE_LABELS)
+    options = list(ZS06_FEEDBACK_MODE_LABELS)
     if include_candidate:
         options.append("candidate")
-    labels = dict(FEEDBACK_MODE_LABELS)
+    labels = dict(ZS06_FEEDBACK_MODE_LABELS)
     if include_candidate:
         labels["candidate"] = "Candidate (legacy diagnostic)"
     return _translated_select(options, labels, "feedback_mode")
+
+
+def _easyiot_feedback_mode_selector():
+    return _translated_select(
+        EASYIOT_FEEDBACK_MODE_LABELS, EASYIOT_FEEDBACK_MODE_LABELS, "feedback_mode"
+    )
 
 
 def _format_top_match_summary(result, catalog):
@@ -125,8 +201,195 @@ def climate_schema(current, *, is_paused=False):
     return vol.Schema(fields)
 
 
+def _entry_climate_topics(hass, exclude=None):
+    topics = set()
+    config_entries_mgr = getattr(hass, "config_entries", None)
+    if config_entries_mgr is None or not callable(getattr(config_entries_mgr, "async_entries", None)):
+        return topics
+    for entry in config_entries_mgr.async_entries(DOMAIN):
+        if entry.entry_id != exclude and entry.data.get("kind") == "climate":
+            other = {**entry.data, **entry.options}
+            other_topic = other.get("controller_data")
+            try:
+                norm_other = normalize_base_topic(other_topic) if isinstance(other_topic, str) else other_topic
+            except ValueError:
+                norm_other = other_topic
+            if isinstance(norm_other, str) and norm_other:
+                topics.add(norm_other)
+    return topics
+
+
+def yaml_controller_entities(hass, topic: str) -> list[str]:
+    """Return sorted entity IDs / names of YAML SmartIR climate entities using this topic."""
+    yaml_map = (getattr(hass, "data", None) or {}).get(YAML_CLIMATE_CONTROLLERS_KEY)
+    if not isinstance(yaml_map, dict) or topic not in yaml_map:
+        return []
+    raw_holders = yaml_map[topic]
+    if isinstance(raw_holders, dict):
+        items = raw_holders.values()
+    elif isinstance(raw_holders, (set, list, tuple)):
+        items = raw_holders
+    else:
+        items = (raw_holders,)
+    labels = []
+    for item in items:
+        if isinstance(item, str):
+            label = item
+        else:
+            label = getattr(item, "entity_id", None) or getattr(item, "name", None) or "yaml"
+        labels.append(str(label))
+    return sorted(set(labels))
+
+
+def controller_type_schema(current):
+    default_type = current.get("controller_type", CONTROLLER_TYPE_ZS06)
+    if default_type not in SELECTABLE_CONTROLLER_TYPE_LABELS:
+        default_type = CONTROLLER_TYPE_ZS06
+    return vol.Schema({
+        vol.Required("controller_type", default=default_type): _translated_select(
+            SELECTABLE_CONTROLLER_TYPE_LABELS,
+            SELECTABLE_CONTROLLER_TYPE_LABELS,
+            "controller_type",
+        ),
+    })
+
+
+def hub_schema(hass, current, *, discovered=None, controller_type=None):
+    if discovered is None:
+        discovered = discover_ir_controllers(hass)
+    if controller_type in (CONTROLLER_TYPE_ZS06, CONTROLLER_TYPE_EASYIOT):
+        discovered = {
+            topic: info
+            for topic, info in discovered.items()
+            if info.get("controller_type") == controller_type
+        }
+    configured_topics = _entry_climate_topics(hass)
+    default_topic = current.get("controller_data")
+    if not default_topic and discovered:
+        default_topic = next(
+            (
+                topic
+                for topic in discovered
+                if topic not in configured_topics and not yaml_controller_entities(hass, topic)
+            ),
+            next(iter(discovered)),
+        )
+    if discovered and getattr(ha_selector, "SelectSelector", None) is not None:
+        options = [
+            {
+                "value": topic,
+                "label": format_controller_label(
+                    topic,
+                    info,
+                    in_yaml=bool(yaml_controller_entities(hass, topic)),
+                    configured=(topic in configured_topics),
+                ),
+            }
+            for topic, info in discovered.items()
+        ]
+        topic_selector = ha_selector.SelectSelector(
+            ha_selector.SelectSelectorConfig(
+                options=options,
+                mode=ha_selector.SelectSelectorMode.DROPDOWN,
+                custom_value=True,
+            )
+        )
+    else:
+        topic_selector = str
+    topic_key = vol.Required("controller_data", default=default_topic) if default_topic else vol.Required("controller_data")
+    fields = {topic_key: topic_selector}
+    if controller_type is None:
+        fields[vol.Required("controller_type", default=current.get("controller_type", "auto"))] = _translated_select(
+            CONTROLLER_TYPE_LABELS, CONTROLLER_TYPE_LABELS, "controller_type"
+        )
+    fields[vol.Required("setup_mode", default=current.get("setup_mode", "match"))] = _translated_select(
+        SETUP_MODE_LABELS, SETUP_MODE_LABELS, "setup_mode"
+    )
+    return vol.Schema(fields)
+
+
+def brand_schema(brands, default=None):
+    key = vol.Required("manufacturer", default=default) if default and default in brands else vol.Required("manufacturer")
+    return vol.Schema({key: vol.In(brands)})
+
+
 def manufacturer_schema(catalog):
-    return vol.Schema({vol.Required("manufacturer"): vol.In(sorted({item["manufacturer"] for item in catalog}))})
+    return brand_schema(sorted({item["manufacturer"] for item in catalog}))
+
+
+def easyiot_capture_schema(current):
+    default_topic = current.get("controller_data", "")
+    topic_key = vol.Required("controller_data", default=default_topic) if default_topic else vol.Required("controller_data")
+    return vol.Schema({
+        topic_key: str,
+        vol.Required("action", default=current.get("action", "match")): _translated_select(
+            EASYIOT_CAPTURE_ACTIONS, EASYIOT_CAPTURE_ACTIONS, "easyiot_capture_action"
+        ),
+    })
+
+
+def easyiot_code_schema(manufacturer, matched_kfid=None, matched_entries=()):
+    choices = {}
+    if matched_kfid:
+        norm = normalize_kfid_hex(matched_kfid)
+        dec = int(norm, 16)
+        brand_label = matched_entries[0]["brand"] if matched_entries else (manufacturer or "Custom / Unlisted")
+        choices[norm] = f"★ {dec:04d} ({norm}) — {brand_label}"
+    if manufacturer:
+        for item in list_easyiot_brand_codes(manufacturer):
+            kfid = item["hass_code"]
+            if kfid not in choices:
+                choices[kfid] = f"{item['code']} ({kfid}) — {item['brand']}"
+    field = vol.Required("device_code", default=next(iter(choices))) if choices else vol.Required("device_code")
+    return vol.Schema({field: vol.In(choices)})
+
+
+def easyiot_review_schema(current):
+    feedback_mode = current.get("feedback_mode", "native")
+    if feedback_mode not in EASYIOT_FEEDBACK_MODE_LABELS:
+        feedback_mode = "native"
+    default_name = current.get("name") or f"SmartIR {current.get('manufacturer', 'ZB-IR01')}".strip()
+    return vol.Schema({
+        vol.Required("name", default=default_name): str,
+        vol.Required("controller_data", default=current.get("controller_data", "")): str,
+        vol.Optional("feedback_mode", default=feedback_mode): _easyiot_feedback_mode_selector(),
+        vol.Required("action", default="save"): _translated_select(
+            EASYIOT_REVIEW_ACTIONS, EASYIOT_REVIEW_ACTIONS, "review_action"
+        ),
+    })
+
+
+def easyiot_options_schema(current):
+    feedback_mode = current.get("feedback_mode", "native")
+    if feedback_mode not in EASYIOT_FEEDBACK_MODE_LABELS:
+        feedback_mode = "native"
+    brand = current.get("manufacturer", "")
+    model_val = current.get("model", "")
+    brand_items = list_easyiot_brand_codes(brand) if brand else []
+    if brand_items and getattr(ha_selector, "SelectSelector", None) is not None:
+        options = [
+            {
+                "value": item["hass_code"],
+                "label": f"{item['code']} ({item['hass_code']}) — {item['brand']}",
+            }
+            for item in brand_items
+        ]
+        model_selector = ha_selector.SelectSelector(
+            ha_selector.SelectSelectorConfig(
+                options=options,
+                mode=ha_selector.SelectSelectorMode.DROPDOWN,
+                custom_value=True,
+            )
+        )
+    else:
+        model_selector = str
+    return vol.Schema({
+        vol.Required("name", default=current.get("name", "SmartIR ZB-IR01")): str,
+        vol.Required("model", default=model_val): model_selector,
+        vol.Required("controller_data", default=current.get("controller_data", "")): str,
+        vol.Optional("feedback_mode", default=feedback_mode): _easyiot_feedback_mode_selector(),
+        vol.Optional("delay", default=current.get("delay", 0.5)): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=5.0)),
+    })
 
 
 def capture_schema(current):
@@ -174,7 +437,7 @@ def code_schema(catalog, manufacturer, shortlisted=()):
 
 def review_schema(current):
     feedback_mode = current.get("feedback_mode", "protocol")
-    if feedback_mode not in FEEDBACK_MODE_LABELS:
+    if feedback_mode not in ZS06_FEEDBACK_MODE_LABELS:
         feedback_mode = "observe" if feedback_mode == "candidate" else "protocol"
     return vol.Schema({
         vol.Required("name", default=current.get("name", "SmartIR UFO-R4Z")): str,
@@ -187,13 +450,53 @@ def review_schema(current):
 
 
 def validate_controller(hass, topic, exclude=None):
-    topic = validate_topic(topic)
+    topic = normalize_base_topic(topic)
     for entry in hass.config_entries.async_entries(DOMAIN):
         if entry.entry_id != exclude and entry.data.get("kind") == "climate":
             other = {**entry.data, **entry.options}
-            if other.get("controller_data") == topic:
+            other_topic = other.get("controller_data")
+            try:
+                norm_other = normalize_base_topic(other_topic) if isinstance(other_topic, str) else other_topic
+            except ValueError:
+                norm_other = other_topic
+            if norm_other == topic:
                 raise ValueError("controller already configured")
+    yaml_holders = yaml_controller_entities(hass, topic)
+    if yaml_holders:
+        _LOGGER.warning(
+            "Controller topic %s is already configured via YAML SmartIR climate (%s); "
+            "blocking duplicate Config Flow setup to avoid kfid/feedback conflicts",
+            topic,
+            ", ".join(yaml_holders),
+        )
+        raise ControllerUsedByYamlError(f"controller already configured in YAML ({', '.join(yaml_holders)})")
     return topic
+
+
+async def validate_easyiot_climate(hass, values, exclude=None):
+    topic = validate_controller(hass, values["controller_data"], exclude)
+    values["controller_data"] = topic
+    values["model"] = normalize_kfid_hex(str(values.get("model", "")))
+    values["controller_type"] = CONTROLLER_TYPE_EASYIOT
+    values["device_code"] = EASYIOT_CLIMATE_DEVICE_CODE
+    mode = values.get("feedback_mode")
+    if mode is None:
+        mode = "native" if values.get("feedback", True) else "off"
+    if mode not in EASYIOT_FEEDBACK_MODE_LABELS:
+        raise ValueError("unsupported feedback_mode for easyiot")
+    values["feedback_mode"] = mode
+    values["feedback"] = mode != "off"
+    delay = float(values.get("delay", 0.5))
+    if not 0.0 <= delay <= 5.0:
+        raise ValueError("delay out of range")
+    values["delay"] = delay
+    matches = await hass.async_add_executor_job(lookup_kfid, values["model"])
+    if matches:
+        existing_mfr = str(values.get("manufacturer") or "").strip().casefold()
+        if not existing_mfr or not any(m["brand"].casefold() == existing_mfr for m in matches):
+            values["manufacturer"] = matches[0]["brand"]
+    else:
+        values.setdefault("manufacturer", "Easyiot")
 
 
 async def validate_climate(hass, values, exclude=None):
@@ -257,20 +560,158 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_climate(self, user_input=None):
         # Keep the old one-page path for existing automations/tests that submit a code.
-        if user_input is not None and "device_code" in user_input:
+        if user_input is not None and "device_code" in user_input and "setup_mode" not in user_input:
             return await self._create_climate(user_input)
-        catalog = await self.hass.async_add_executor_job(bundled_catalog)
+        # Keep direct brand shortcut for existing UFO-R4Z tests/callers.
+        if user_input is not None and "manufacturer" in user_input and "controller_data" not in user_input:
+            self._controller_type = CONTROLLER_TYPE_ZS06
+            self._setup_mode = "match"
+            self._manufacturer = user_input["manufacturer"]
+            self._warm_brand_cache(self._manufacturer)
+            return await self.async_step_climate_capture()
+
+        errors = {}
+        current = getattr(self, "_hub", {})
+        if user_input is not None and "controller_data" in user_input:
+            current = dict(user_input)
+            try:
+                topic = validate_controller(self.hass, user_input["controller_data"])
+            except ControllerUsedByYamlError:
+                errors["base"] = "controller_used_by_yaml"
+            except ValueError:
+                errors["base"] = "invalid_profile_or_controller"
+            else:
+                req_type = user_input.get("controller_type", "auto")
+                if req_type == "auto":
+                    ctrl_type = detect_controller_type(self.hass, topic)
+                    if ctrl_type is None:
+                        all_disc = await async_discover_ir_controllers(self.hass)
+                        ctrl_type = (all_disc.get(topic) or {}).get("controller_type")
+                    if ctrl_type is None:
+                        errors["base"] = "controller_type_unknown"
+                elif req_type in (CONTROLLER_TYPE_ZS06, CONTROLLER_TYPE_EASYIOT):
+                    ctrl_type = req_type
+                else:
+                    ctrl_type = None
+                    errors["base"] = "invalid_profile_or_controller"
+                if not errors:
+                    self._controller_type = ctrl_type
+                    self._setup_mode = user_input.get("setup_mode", "match")
+                    self._hub = {
+                        "controller_data": topic,
+                        "controller_type": ctrl_type,
+                        "setup_mode": self._setup_mode,
+                    }
+                    self._pending_capture = {"controller_data": topic}
+                    self._capture = {"controller_data": topic}
+                    if ctrl_type == CONTROLLER_TYPE_EASYIOT and self._setup_mode == "match":
+                        return await self.async_step_climate_capture()
+                    return await self.async_step_climate_brand()
+            return self.async_show_form(
+                step_id="climate",
+                data_schema=hub_schema(self.hass, current),
+                errors=errors,
+            )
+
+        if user_input is not None:
+            current = {**current, **user_input}
+            req_type = user_input.get("controller_type")
+            if req_type in (CONTROLLER_TYPE_ZS06, CONTROLLER_TYPE_EASYIOT):
+                self._controller_type = req_type
+                self._hub = {"controller_type": req_type}
+                return await self.async_step_climate_controller()
+            errors["base"] = "invalid_profile_or_controller"
+
+        return self.async_show_form(
+            step_id="climate",
+            data_schema=controller_type_schema(current),
+            errors=errors,
+        )
+
+    async def async_step_climate_controller(self, user_input=None):
+        """Select a Zigbee2MQTT IR controller filtered by the chosen hardware type."""
+        ctrl_type = getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06)
+        all_discovered = await async_discover_ir_controllers(self.hass)
+        matching = {
+            topic: info
+            for topic, info in all_discovered.items()
+            if info.get("controller_type") == ctrl_type
+        }
+        current = dict(getattr(self, "_hub", {}))
+        errors = {}
+        if user_input is not None:
+            current = {**current, **user_input}
+            try:
+                topic = validate_controller(self.hass, user_input["controller_data"])
+            except ControllerUsedByYamlError:
+                errors["base"] = "controller_used_by_yaml"
+            except ValueError:
+                errors["base"] = "invalid_profile_or_controller"
+            else:
+                self._controller_type = ctrl_type
+                self._setup_mode = user_input.get("setup_mode", "match")
+                self._hub = {
+                    "controller_data": topic,
+                    "controller_type": ctrl_type,
+                    "setup_mode": self._setup_mode,
+                }
+                self._pending_capture = {"controller_data": topic}
+                self._capture = {"controller_data": topic}
+                if ctrl_type == CONTROLLER_TYPE_EASYIOT and self._setup_mode == "match":
+                    return await self.async_step_climate_capture()
+                return await self.async_step_climate_brand()
+
+        controller_label = (
+            "Easyiot ZB-IR01" if ctrl_type == CONTROLLER_TYPE_EASYIOT else "UFO-R4Z / ZS06"
+        )
+        return self.async_show_form(
+            step_id="climate_controller",
+            data_schema=hub_schema(
+                self.hass, current, discovered=matching, controller_type=ctrl_type
+            ),
+            errors=errors,
+            description_placeholders={
+                "controller_label": controller_label,
+                "found_count": str(len(matching)),
+            },
+        )
+
+    def _warm_brand_cache(self, brand):
+        if callable(getattr(self.hass, "async_create_task", None)):
+            async def _warm_brand(target_brand=brand):
+                try:
+                    await self.hass.async_add_executor_job(warm_manufacturer_match_cache, target_brand)
+                except Exception:
+                    pass
+            self.hass.async_create_task(_warm_brand())
+
+    async def async_step_climate_brand(self, user_input=None):
+        """Select air-conditioner brand for either UFO-R4Z or ZB-IR01."""
+        ctrl_type = getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06)
+        if ctrl_type == CONTROLLER_TYPE_EASYIOT:
+            brands = await self.hass.async_add_executor_job(list_easyiot_brands)
+        else:
+            catalog = await self.hass.async_add_executor_job(bundled_catalog)
+            brands = sorted({item["manufacturer"] for item in catalog})
+
         if user_input is not None:
             self._manufacturer = user_input["manufacturer"]
-            if callable(getattr(self.hass, "async_create_task", None)):
-                async def _warm_brand(brand=self._manufacturer):
-                    try:
-                        await self.hass.async_add_executor_job(warm_manufacturer_match_cache, brand)
-                    except Exception:
-                        pass
-                self.hass.async_create_task(_warm_brand())
+            if getattr(self, "_setup_mode", "match") == "manual":
+                self._matched_kfid = None
+                self._matched_entries = ()
+                self._matched_candidates = ()
+                self._shortlisted_codes = ()
+                self._capture_timings = ()
+                self._match_status = "manual"
+                self._top_match_summary = "manual"
+                return await self.async_step_climate_code()
+            self._warm_brand_cache(self._manufacturer)
             return await self.async_step_climate_capture()
-        return self.async_show_form(step_id="climate", data_schema=manufacturer_schema(catalog))
+
+        return self.async_show_form(
+            step_id="climate_brand",
+            data_schema=brand_schema(brands, getattr(self, "_manufacturer", None)),
+        )
 
     def _supports_progress(self):
         return (
@@ -288,8 +729,65 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._match_status = result["status"]
         self._top_match_summary = _format_top_match_summary(result, catalog)
 
+    def _commit_easyiot_match(self, topic, result):
+        self._capture = {"controller_data": topic}
+        self._matched_kfid = result["kfid_hex"]
+        self._matched_entries = tuple(result.get("matches") or ())
+        if self._matched_entries:
+            self._manufacturer = self._matched_entries[0]["brand"]
+            self._match_status = "matched"
+            self._top_match_summary = f"★ {result['code']} ({result['kfid_hex']}) — {self._manufacturer}"
+        else:
+            if not getattr(self, "_manufacturer", None):
+                self._manufacturer = "Custom / Unlisted"
+            self._match_status = "unlisted"
+            self._top_match_summary = f"★ {result['code']} ({result['kfid_hex']}) — Custom / Unlisted"
+
     async def async_step_climate_capture(self, user_input=None):
         """Use guided physical remote captures to rank matching library codes."""
+        if getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06) == CONTROLLER_TYPE_EASYIOT:
+            current = getattr(self, "_pending_capture", getattr(self, "_capture", {}))
+            errors = {}
+            if user_input is None and getattr(self, "_easyiot_match_error", None):
+                errors["base"] = self._easyiot_match_error
+                self._easyiot_match_error = None
+            if user_input is not None:
+                if user_input.get("action") == "manual":
+                    self._setup_mode = "manual"
+                    return await self.async_step_climate_brand()
+                try:
+                    topic = validate_controller(self.hass, user_input["controller_data"])
+                except ControllerUsedByYamlError:
+                    errors["base"] = "controller_used_by_yaml"
+                except ValueError:
+                    errors["base"] = "invalid_profile_or_controller"
+                else:
+                    pending = {"controller_data": topic, "action": user_input.get("action", "match")}
+                    self._pending_capture = pending
+                    self._capture = {"controller_data": topic}
+                    if self._supports_progress():
+                        self._easyiot_match_task = None
+                        self._easyiot_match_error = None
+                        self._easyiot_match_result = None
+                        return await self.async_step_climate_capture_wait()
+                    try:
+                        res = await async_match_ac(self.hass, topic)
+                    except HomeAssistantError as err:
+                        _LOGGER.warning("Easyiot ZB-IR01 matching failed on %s: %s", topic, err)
+                        errors["base"] = "easyiot_match_failed"
+                    except (TimeoutError, OSError, ValueError) as err:
+                        _LOGGER.warning("Easyiot ZB-IR01 matching failed on %s: %s", topic, err)
+                        errors["base"] = "capture_failed"
+                    else:
+                        self._commit_easyiot_match(topic, res)
+                        return await self.async_step_climate_code()
+            return self.async_show_form(
+                step_id="climate_capture",
+                data_schema=easyiot_capture_schema(current),
+                errors=errors,
+                description_placeholders={"manufacturer": getattr(self, "_manufacturer", "ZB-IR01")},
+            )
+
         current = getattr(self, "_pending_capture", getattr(self, "_capture", {}))
         errors = {}
         if user_input is None and getattr(self, "_step1_error", None):
@@ -298,6 +796,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 topic = validate_controller(self.hass, user_input["controller_data"])
+            except ControllerUsedByYamlError:
+                errors["base"] = "controller_used_by_yaml"
             except ValueError:
                 errors["base"] = "invalid_profile_or_controller"
             else:
@@ -326,7 +826,41 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"manufacturer": self._manufacturer})
 
     async def async_step_climate_capture_wait(self, user_input=None):
-        """Show 2-phase live progress for step 1 IR capture and matching."""
+        """Show live progress for remote capture and matching."""
+        if getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06) == CONTROLLER_TYPE_EASYIOT:
+            match_task = getattr(self, "_easyiot_match_task", None)
+            if match_task is None:
+                topic = self._pending_capture["controller_data"]
+
+                async def _run_easyiot_match():
+                    try:
+                        self._easyiot_match_result = await async_match_ac(self.hass, topic)
+                    except HomeAssistantError as err:
+                        _LOGGER.warning("Easyiot ZB-IR01 matching failed on %s: %s", topic, err)
+                        self._easyiot_match_error = "easyiot_match_failed"
+                    except (TimeoutError, OSError, ValueError) as err:
+                        _LOGGER.warning("Easyiot ZB-IR01 matching failed on %s: %s", topic, err)
+                        self._easyiot_match_error = "capture_failed"
+
+                self._easyiot_match_task = self.hass.async_create_task(_run_easyiot_match())
+                return self.async_show_progress(
+                    step_id="climate_capture_wait",
+                    progress_action="matching_easyiot",
+                    progress_task=self._easyiot_match_task,
+                    description_placeholders={"manufacturer": getattr(self, "_manufacturer", "ZB-IR01")},
+                )
+            if not match_task.done():
+                return self.async_show_progress(
+                    step_id="climate_capture_wait",
+                    progress_action="matching_easyiot",
+                    progress_task=match_task,
+                    description_placeholders={"manufacturer": getattr(self, "_manufacturer", "ZB-IR01")},
+                )
+            self._easyiot_match_task = None
+            if getattr(self, "_easyiot_match_error", None):
+                return self.async_show_progress_done(next_step_id="climate_capture")
+            self._commit_easyiot_match(self._pending_capture["controller_data"], self._easyiot_match_result)
+            return self.async_show_progress_done(next_step_id="climate_code")
         capture_task = getattr(self, "_step1_capture_task", None)
         if capture_task is None:
             topic = self._pending_capture["controller_data"]
@@ -530,6 +1064,53 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_progress_done(next_step_id="climate_code")
 
     async def async_step_climate_code(self, user_input=None):
+        if getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06) == CONTROLLER_TYPE_EASYIOT:
+            capture = getattr(self, "_capture", {})
+            matched_kfid = getattr(self, "_matched_kfid", None)
+            matched_entries = getattr(self, "_matched_entries", ())
+            mfr = getattr(self, "_manufacturer", "")
+            if user_input is not None:
+                kfid_hex = normalize_kfid_hex(str(user_input["device_code"]))
+                matches = await self.hass.async_add_executor_job(lookup_kfid, kfid_hex)
+                brand = mfr
+                if matches and (
+                    not brand
+                    or brand == "Custom / Unlisted"
+                    or not any(m["brand"].casefold() == brand.casefold() for m in matches)
+                ):
+                    brand = matches[0]["brand"]
+                self._manufacturer = brand or "Easyiot"
+                self._climate = {
+                    "controller_type": CONTROLLER_TYPE_EASYIOT,
+                    "device_code": EASYIOT_CLIMATE_DEVICE_CODE,
+                    "model": kfid_hex,
+                    "manufacturer": self._manufacturer,
+                    "feedback_mode": "native",
+                    "feedback": True,
+                    "delay": 0.5,
+                    "name": f"SmartIR {self._manufacturer}".strip(),
+                }
+                if capture.get("controller_data"):
+                    self._climate["controller_data"] = capture["controller_data"]
+                self._easyiot_tested_key = None
+                self._tested_label = ""
+                return await self.async_step_climate_review()
+            schema = await self.hass.async_add_executor_job(
+                easyiot_code_schema, mfr, matched_kfid, matched_entries
+            )
+            return self.async_show_form(
+                step_id="climate_code",
+                data_schema=schema,
+                description_placeholders={
+                    "manufacturer": mfr or "ZB-IR01",
+                    "matching": getattr(self, "_match_status", "manual"),
+                    "matched_count": str(1 if matched_kfid else 0),
+                    "captures": "1" if matched_kfid else "0",
+                    "pulses": "ZB-IR01",
+                    "top_match": getattr(self, "_top_match_summary", "0"),
+                },
+            )
+
         catalog = await self.hass.async_add_executor_job(bundled_catalog)
         capture = getattr(self, "_capture", {})
         if user_input is not None:
@@ -553,6 +1134,51 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             })
 
     async def async_step_climate_review(self, user_input=None):
+        if getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06) == CONTROLLER_TYPE_EASYIOT:
+            current = getattr(self, "_climate", {})
+            errors = {}
+            tested = getattr(self, "_tested_label", "")
+            values = current
+            if user_input is not None:
+                values = {**current, **user_input}
+                action = values.get("action", "save")
+                if action == "change_code":
+                    self._climate = {k: v for k, v in values.items() if k != "action"}
+                    return await self.async_step_climate_code()
+                try:
+                    await validate_easyiot_climate(self.hass, values)
+                except ControllerUsedByYamlError:
+                    errors["base"] = "controller_used_by_yaml"
+                except (ValueError, OSError):
+                    errors["base"] = "invalid_profile_or_controller"
+                else:
+                    if action.startswith("test_"):
+                        pair = (values["controller_data"], values["model"])
+                        already_init = getattr(self, "_easyiot_tested_key", None) == pair
+                        try:
+                            tested = await async_test_ac_command(
+                                self.hass,
+                                values["controller_data"],
+                                values["model"],
+                                action,
+                                delay=values.get("delay", 0.5),
+                                already_initialized=already_init,
+                            )
+                        except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                            errors["base"] = "test_failed"
+                        else:
+                            self._easyiot_tested_key = pair
+                            self._tested_label = tested
+                            self._climate = {k: v for k, v in values.items() if k != "action"}
+                    else:
+                        return await self._create_climate(values)
+            return self.async_show_form(
+                step_id="climate_review",
+                data_schema=easyiot_review_schema(values),
+                errors=errors,
+                description_placeholders={"tested": tested},
+            )
+
         current = getattr(self, "_climate", {})
         errors = {}
         tested = getattr(self, "_tested_label", "")
@@ -563,6 +1189,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 values["feedback"] = user_input["feedback_mode"] != "off"
             try:
                 await validate_climate(self.hass, values)
+            except ControllerUsedByYamlError:
+                errors["base"] = "controller_used_by_yaml"
             except (ValueError, OSError):
                 errors["base"] = "invalid_profile_or_controller"
             else:
@@ -632,15 +1260,25 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def _create_climate(self, values):
         values = {key: value for key, value in values.items() if key != "action"}
         errors = {}
+        is_easyiot = (
+            values.get("controller_type") == CONTROLLER_TYPE_EASYIOT
+            or getattr(self, "_controller_type", None) == CONTROLLER_TYPE_EASYIOT
+        )
         try:
-            await validate_climate(self.hass, values)
+            if is_easyiot:
+                await validate_easyiot_climate(self.hass, values)
+            else:
+                await validate_climate(self.hass, values)
+        except ControllerUsedByYamlError:
+            errors["base"] = "controller_used_by_yaml"
         except (ValueError, OSError):
             errors["base"] = "invalid_profile_or_controller"
         else:
             await self.async_set_unique_id(values["controller_data"])
             self._abort_if_unique_id_configured()
             return self.async_create_entry(title=values["name"], data={"kind": "climate", **values})
-        return self.async_show_form(step_id="climate_review", data_schema=review_schema(values), errors=errors)
+        schema = easyiot_review_schema(values) if is_easyiot else review_schema(values)
+        return self.async_show_form(step_id="climate_review", data_schema=schema, errors=errors)
 
     @staticmethod
     @callback
@@ -659,6 +1297,31 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
         entry = self._current_entry()
         current = {**entry.data, **entry.options}
         climate = entry.data.get("kind") == "climate"
+        is_easyiot = climate and current.get("controller_type") == CONTROLLER_TYPE_EASYIOT
+        if is_easyiot:
+            errors = {}
+            if user_input is not None:
+                submitted = dict(user_input)
+                try:
+                    if normalize_base_topic(submitted["controller_data"]) != entry.data["controller_data"]:
+                        raise ValueError("controller identity cannot change")
+                    if current.get("manufacturer") and "manufacturer" not in submitted:
+                        submitted["manufacturer"] = current["manufacturer"]
+                    await validate_easyiot_climate(self.hass, submitted, entry.entry_id)
+                except ControllerUsedByYamlError:
+                    errors["base"] = "controller_used_by_yaml"
+                except (ValueError, OSError):
+                    errors["base"] = "invalid_profile_or_controller"
+                else:
+                    return self.async_create_entry(title="", data=submitted)
+            schema = await self.hass.async_add_executor_job(easyiot_options_schema, current)
+            return self.async_show_form(
+                step_id="init",
+                errors=errors,
+                description_placeholders={"pause_status": ""},
+                data_schema=schema,
+            )
+
         active_ctrl = (
             self.hass.data.get("smartir_zs06", {}).get(current.get("controller_data"))
             if climate else None
@@ -676,6 +1339,8 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
                     await validate_climate(self.hass, submitted, entry.entry_id)
                     if resume_feedback and is_paused and not getattr(active_ctrl, "closed", False):
                         await active_ctrl.async_set_feedback_pause(False)
+            except ControllerUsedByYamlError:
+                errors["base"] = "controller_used_by_yaml"
             except (ValueError, OSError):
                 errors["base"] = "invalid_profile_or_controller"
             else:

@@ -5,7 +5,7 @@
       "user": {
         "title": "SmartIR",
         "menu_options": {
-          "climate": "Thêm điều hòa UFO-R4Z (2 chiều)",
+          "climate": "Thêm điều hòa (UFO-R4Z / ZB-IR01)",
           "updater": "Cài đặt tự động cập nhật"
         }
       },
@@ -17,17 +17,33 @@
         }
       },
       "climate": {
+        "title": "Chọn loại bộ điều khiển hồng ngoại",
+        "description": "Chọn loại bộ hồng ngoại Zigbee2MQTT cần thiết lập. SmartIR sẽ tự động dò các thiết bị tương ứng ở bước tiếp theo.",
+        "data": {
+          "controller_type": "Loại bộ hồng ngoại"
+        }
+      },
+      "climate_controller": {
+        "title": "Chọn bộ {controller_label}",
+        "description": "Đã tìm thấy {found_count} bộ {controller_label} trong Zigbee2MQTT. Chọn thiết bị bên dưới (hoặc nhập topic MQTT thủ công nếu chưa thấy trong danh sách).",
+        "data": {
+          "controller_data": "Bộ điều khiển hồng ngoại (Zigbee2MQTT)",
+          "setup_mode": "Cách thiết lập"
+        }
+      },
+      "climate_brand": {
         "title": "Chọn hãng điều hòa",
         "data": {
           "manufacturer": "Hãng điều hòa"
         }
       },
       "climate_capture": {
-        "title": "Nhận diện remote {manufacturer} (Bước 1/2)",
-        "description": "1) Đặt remote {manufacturer} ở chế độ Làm lạnh (Cool) 24–25°C (quạt Auto hoặc Low). Nếu remote đang tắt, chuẩn bị bấm nút BẬT (ON); nếu đang bật Cool sẵn, chuẩn bị bấm Giảm nhiệt độ (Temp -). Tránh bấm Tắt (OFF), Đảo gió, Hẹn giờ hoặc Eco.\n2) Cầm remote hướng vào UFO-R4Z ở khoảng cách 0,5–1,5 m.\n3) Bấm GỬI trước, sau đó bấm nút đó đúng 1 lần về phía UFO-R4Z trong vòng 30 giây.",
+        "title": "Nhận diện remote {manufacturer}",
+        "description": "Hướng điều khiển vật lý về phía bộ hồng ngoại và bấm nút BẬT/TẮT (hoặc Giảm nhiệt độ khi dùng UFO-R4Z ở Cool 24–25°C) trong vòng 30 giây sau khi bấm GỬI.",
         "data": {
-          "controller_data": "Topic MQTT của UFO-R4Z (không có /set)",
-          "remote_model": "Model remote hoặc điều hòa (không bắt buộc)"
+          "controller_data": "Topic MQTT của bộ hồng ngoại (không có /set)",
+          "remote_model": "Model remote hoặc điều hòa (không bắt buộc)",
+          "action": "Thao tác"
         }
       },
       "climate_capture_second": {
@@ -39,17 +55,17 @@
       },
       "climate_code": {
         "title": "Chọn mã điều hòa",
-        "description": "{manufacturer}: đã thu {captures} lệnh ({pulses} xung · trạng thái: {matching}).\nMã phù hợp nhất: {top_match}\nCác mã có dấu ★ được xếp hạng khớp cao nhất (% khớp; Δ+ = đã khớp nhịp Temp +); toàn bộ mã khác của hãng cũng hiển thị bên dưới.",
+        "description": "{manufacturer}: đã thu {captures} lệnh ({pulses} · trạng thái: {matching}).\nMã phù hợp nhất: {top_match}\nCác mã có dấu ★ được xếp hạng khớp cao nhất; toàn bộ mã khác của hãng cũng hiển thị bên dưới.",
         "data": {
           "device_code": "Model / mã điều hòa"
         }
       },
       "climate_review": {
         "title": "Kiểm tra điều khiển và lưu",
-        "description": "Chế độ đồng bộ phản hồi từ remote vật lý được bật tự động mặc định; các thông số nâng cao có thể chỉnh trong Cấu hình (Configure) sau khi lưu. Tùy chọn: bạn có thể phát thử 1 lệnh IR thật, hoặc thu 2 lần để lưu mẫu xác thực trước khi lưu. {tested}",
+        "description": "Chế độ đồng bộ phản hồi từ remote vật lý được bật tự động mặc định. Tùy chọn: phát thử lệnh IR để kiểm tra điều hòa có nhận đúng trước khi lưu. {tested}",
         "data": {
           "name": "Tên thiết bị điều hòa",
-          "controller_data": "Topic MQTT của UFO-R4Z (không có /set)",
+          "controller_data": "Topic MQTT của bộ hồng ngoại (không có /set)",
           "feedback_mode": "Chế độ phản hồi từ remote vật lý",
           "action": "Thao tác"
         }
@@ -59,12 +75,16 @@
       "capturing_step1": "Đang lắng nghe tín hiệu remote {manufacturer} từ UFO-R4Z... Hãy bấm nút trên remote 1 lần trong vòng 30 giây.",
       "matching_step1": "Đã thu được {pulses} xung — đang giải mã và so khớp với thư viện {manufacturer}...",
       "capturing_step2": "Đang chờ bấm Tăng nhiệt độ (Temp +) trên remote {manufacturer}... Hãy bấm 1 lần về phía UFO-R4Z trong vòng 30 giây.",
-      "matching_step2": "Đã thu được {pulses} xung — đang đối chiếu nhịp tăng nhiệt độ trong thư viện {manufacturer}..."
+      "matching_step2": "Đã thu được {pulses} xung — đang đối chiếu nhịp tăng nhiệt độ trong thư viện {manufacturer}...",
+      "matching_easyiot": "ZB-IR01 đang ở chế độ dò mã... Hướng remote điều hòa về phía ZB-IR01 và bấm nút BẬT/TẮT trong vòng 30 giây."
     },
     "error": {
-      "invalid_profile_or_controller": "Mã điều hòa hoặc topic MQTT không hợp lệ, topic đã được dùng cho thiết bị khác, hoặc mã chỉ nhận (RX-only) nhưng đang tắt phản hồi. Không thể đổi topic trong Cấu hình.",
-      "test_failed": "Không gửi được lệnh phát thử. Hãy kiểm tra lại topic MQTT và kết nối UFO-R4Z rồi thử lại.",
-      "capture_failed": "Không nhận được tín hiệu IR mới trong thời gian chờ. Hãy kiểm tra topic UFO-R4Z và thử bấm lại gần hơn.",
+      "invalid_profile_or_controller": "Mã điều hòa / kfid hoặc topic MQTT không hợp lệ, topic đã được dùng cho thiết bị khác, hoặc mã chỉ nhận (RX-only) nhưng đang tắt phản hồi. Không thể đổi topic trong Cấu hình.",
+      "controller_used_by_yaml": "Topic MQTT của bộ hồng ngoại này đang được dùng bởi một điều hòa SmartIR cấu hình trong YAML. Hãy xóa/comment cấu hình YAML đó và khởi động lại Home Assistant trước khi thiết lập tại đây để tránh ghi đè mã kfid và xung đột phản hồi.",
+      "controller_type_unknown": "Không tự nhận diện được loại bộ hồng ngoại cho topic MQTT này. Vui lòng chọn thủ công UFO-R4Z hoặc Easyiot ZB-IR01.",
+      "easyiot_match_failed": "ZB-IR01 không nhận dạng được mã remote (hết thời gian chờ hoặc remote chưa hỗ trợ). Hãy thử lại hoặc chọn hãng thủ công.",
+      "test_failed": "Không gửi được lệnh phát thử. Hãy kiểm tra lại topic MQTT và kết nối bộ hồng ngoại rồi thử lại.",
+      "capture_failed": "Không nhận được tín hiệu IR mới trong thời gian chờ. Hãy kiểm tra topic MQTT và thử bấm lại gần hơn.",
       "test_required": "Hãy phát thử 1 lệnh trước, rồi bấm đúng trạng thái đó trên remote thật để xác thực.",
       "holdout_failed": "Tín hiệu bấm lần hai không khớp với lần đầu. Chưa có dữ liệu hay trạng thái nào bị thay đổi.",
       "overlay_failed": "Không lưu được mẫu xác thực (có thể file đã tồn tại trước đó). Các mẫu hiện có được giữ nguyên."
@@ -82,8 +102,10 @@
         "data": {
           "name": "Tên thiết bị điều hòa",
           "device_code": "Mã thiết bị (device code)",
-          "controller_data": "Topic MQTT của UFO-R4Z (không có /set)",
+          "model": "Mã điều hòa ZB-IR01 (hex kfid)",
+          "controller_data": "Topic MQTT của bộ hồng ngoại (không có /set)",
           "feedback_mode": "Chế độ phản hồi từ remote vật lý",
+          "delay": "Độ trễ giữa các lệnh (giây)",
           "tx_guard": "Thời gian chặn dội lại sau khi phát TX (giây)",
           "stop_wait": "Độ trễ lệnh STOP thử nghiệm (giây)",
           "rearm_delay": "Độ trễ bật lại mắt thu sau khi nhận RX (giây)",
@@ -95,17 +117,38 @@
       }
     },
     "error": {
-      "invalid_profile_or_controller": "Mã thiết bị hoặc topic MQTT không hợp lệ, bị trùng controller, hoặc mã RX-only đang tắt phản hồi. Không thể đổi topic MQTT tại đây."
+      "invalid_profile_or_controller": "Mã thiết bị / kfid hoặc topic MQTT không hợp lệ, bị trùng controller, hoặc mã RX-only đang tắt phản hồi. Không thể đổi topic MQTT tại đây.",
+      "controller_used_by_yaml": "Topic MQTT của bộ hồng ngoại này đang bị dùng trùng với một điều hòa SmartIR cấu hình trong YAML. Hãy xóa/comment cấu hình YAML đó và khởi động lại Home Assistant để tránh ghi đè mã kfid và xung đột phản hồi."
     }
   },
   "selector": {
+    "controller_type": {
+      "options": {
+        "auto": "Tự động nhận diện từ Zigbee2MQTT (Khuyên dùng)",
+        "zs06": "UFO-R4Z / ZS06 (SmartIR 2 chiều)",
+        "easyiot": "Easyiot ZB-IR01 (Thư viện tích hợp + phản hồi native)"
+      }
+    },
+    "setup_mode": {
+      "options": {
+        "match": "Thiết lập nhanh bằng remote vật lý (Khuyên dùng)",
+        "manual": "Chọn hãng điều hòa thủ công"
+      }
+    },
+    "easyiot_capture_action": {
+      "options": {
+        "match": "Bắt đầu dò mã từ remote (29 giây)",
+        "manual": "Bỏ qua dò mã và chọn hãng thủ công"
+      }
+    },
     "feedback_mode": {
       "options": {
         "protocol": "Tự động đồng bộ từ remote (Khuyên dùng)",
         "verified": "Chỉ đồng bộ các trạng thái đã học xác thực",
         "observe": "Chỉ theo dõi chẩn đoán (không đổi trạng thái thẻ)",
         "off": "Tắt phản hồi (chỉ điều khiển từ Home Assistant)",
-        "candidate": "Chế độ cũ (chẩn đoán candidate)"
+        "candidate": "Chế độ cũ (chẩn đoán candidate)",
+        "native": "Phản hồi native từ ZB-IR01 (Khuyên dùng)"
       }
     },
     "capture_second_action": {
@@ -123,6 +166,7 @@
         "test_off": "Phát thử lệnh TẮT (OFF)",
         "capture_reference": "Thu mẫu remote lần 1 cho trạng thái vừa phát thử",
         "capture_holdout": "Thu mẫu remote lần 2 để xác thực trùng khớp",
+        "change_code": "Chọn mã khác cho hãng này",
         "save": "Lưu thiết bị điều hòa"
       }
     }

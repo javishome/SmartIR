@@ -75,20 +75,22 @@ class EASYIOTController(AbstractController):
         if encoding not in EASYIOT_COMMANDS_ENCODING:
             raise Exception("The encoding is not supported "
                             "by the easyiot controller.")
+
     async def send(self, command):
         """Send a command."""
-        try:
-            # set a command
-            command = "{\"send_command\": \"" + command + "\"}"
-            service_data = {
-                'topic': self._controller_data,
-                'payload': command
-            }
-            await self.hass.services.async_call(
-                'mqtt', 'publish', service_data)
+        from homeassistant.components import mqtt
+        from .easyiot import publish_topic
+
+        payload = json.dumps({"send_command": command})
+        await mqtt.async_publish(
+            self.hass,
+            publish_topic(self._controller_data),
+            payload,
+            qos=0,
+            retain=False,
+        )
+        if self._delay > 0:
             await asyncio.sleep(self._delay)
-        except:
-            raise Exception("Error format!")
 
 class BroadlinkController(AbstractController):
     """Controls a Broadlink device."""

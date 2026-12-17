@@ -22,6 +22,7 @@ from homeassistant.exceptions import HomeAssistantError, ConfigEntryError, Confi
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = 'smartir'
+YAML_CLIMATE_CONTROLLERS_KEY = "smartir_yaml_climates"
 VERSION = '2026.12.0'
 DEFAULT_BRANCH = 'master'
 UPDATE_BRANCHES = [DEFAULT_BRANCH]
@@ -130,18 +131,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     config = {**entry.data, **entry.options}
     if entry.data.get("kind") == "climate":
         from homeassistant.components import mqtt
-        from .ir_profile import load_profile
+        from .easyiot import CONTROLLER_TYPE_EASYIOT, EASYIOT_CLIMATE_DEVICE_CODE
 
-        try:
-            profile = await hass.async_add_executor_job(
-                load_profile, hass.config.config_dir, config["device_code"])
-        except OSError as err:
-            raise ConfigEntryNotReady("IR profile is not available") from err
-        except ValueError as err:
-            raise ConfigEntryError(f"Invalid IR profile: {err}") from err
-        if not await mqtt.async_wait_for_mqtt_client(hass):
-            raise ConfigEntryNotReady("MQTT integration must be configured and loaded")
-        hass.data[DOMAIN][entry.entry_id] = profile
+        controller_type = config.get("controller_type", "zs06")
+        if controller_type == CONTROLLER_TYPE_EASYIOT:
+            device_code = config.get("device_code", EASYIOT_CLIMATE_DEVICE_CODE)
+            device_data = await Helper.load_device_json(hass, "climate", device_code)
+            if device_data is None:
+                raise ConfigEntryNotReady(f"Easyiot device codebook {device_code} is not available")
+            if not await mqtt.async_wait_for_mqtt_client(hass):
+                raise ConfigEntryNotReady("MQTT integration must be configured and loaded")
+            hass.data[DOMAIN][entry.entry_id] = {
+                "controller_type": CONTROLLER_TYPE_EASYIOT,
+                "data": device_data,
+            }
+        else:
+            from .ir_profile import load_profile
+
+            try:
+                profile = await hass.async_add_executor_job(
+                    load_profile, hass.config.config_dir, config["device_code"])
+            except OSError as err:
+                raise ConfigEntryNotReady("IR profile is not available") from err
+            except ValueError as err:
+                raise ConfigEntryError(f"Invalid IR profile: {err}") from err
+            if not await mqtt.async_wait_for_mqtt_client(hass):
+                raise ConfigEntryNotReady("MQTT integration must be configured and loaded")
+            hass.data[DOMAIN][entry.entry_id] = profile
         try:
             await hass.config_entries.async_forward_entry_setups(entry, ["climate"])
         except BaseException:

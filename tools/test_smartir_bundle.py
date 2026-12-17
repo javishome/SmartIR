@@ -506,7 +506,7 @@ class SmartIRBundleTests(unittest.TestCase):
             )
             self.assertEqual(
                 set(doc["selector"]["feedback_mode"]["options"]),
-                {"protocol", "verified", "observe", "off", "candidate"},
+                {"protocol", "verified", "observe", "off", "candidate", "native"},
             )
             self.assertNotIn("feedback", doc["options"]["step"]["init"]["data"])
 
@@ -2377,11 +2377,18 @@ class SmartIRBundleTests(unittest.TestCase):
         self.assertEqual(_key_shape(strings), _key_shape(vi))
         self.assertEqual(
             set(strings["config"]["progress"]),
-            {"capturing_step1", "matching_step1", "capturing_step2", "matching_step2"},
+            {"capturing_step1", "matching_step1", "capturing_step2", "matching_step2", "matching_easyiot"},
         )
         self.assertEqual(
             set(strings["selector"]),
-            {"feedback_mode", "capture_second_action", "review_action"},
+            {
+                "controller_type",
+                "setup_mode",
+                "easyiot_capture_action",
+                "feedback_mode",
+                "capture_second_action",
+                "review_action",
+            },
         )
         self.assertNotIn("already exist", vi["config"]["abort"]["single_instance_allowed"])
         self.assertNotIn("already configured", vi["config"]["abort"]["already_configured"])
@@ -2463,6 +2470,636 @@ class SmartIRBundleTests(unittest.TestCase):
             self.assertEqual(code_form["step_id"], "climate_code")
             self.assertIn("#1688", code_form["description_placeholders"]["top_match"])
             self.assertIn("Δ+", code_form["description_placeholders"]["top_match"])
+
+        asyncio.run(scenario())
+
+    def test_easyiot_catalog_and_protocol(self):
+        _install_stubs()
+        easyiot = importlib.import_module("custom_components.smartir.easyiot")
+
+        easyiot.clear_easyiot_catalog_cache()
+        catalog = easyiot.load_easyiot_ac_catalog()
+        self.assertEqual(len(catalog), 227)
+
+        covered = set()
+        for entry in catalog:
+            for start, end in entry["ranges"]:
+                covered.update(range(start, end + 1))
+        self.assertEqual(covered, set(range(1355)))
+
+        # Verify Daikin 0360 -> 0168, Chigo 0082 -> 0052, Excel G/H tail, overlap 1082, merged brands
+        daikin_codes = easyiot.list_easyiot_brand_codes("Daikin")
+        self.assertEqual(len(daikin_codes), 30)
+        self.assertEqual(
+            daikin_codes[0],
+            {
+                "brand": "Daikin",
+                "code": "0360",
+                "hass_code": "0168",
+                "full_code": "8001016800e8",
+                "code_matching": "0689016800e6",
+            },
+        )
+
+        chigo_matches = easyiot.lookup_kfid("0052")
+        self.assertEqual(len(chigo_matches), 1)
+        self.assertEqual(chigo_matches[0]["brand"], "Chigo")
+        self.assertEqual(chigo_matches[0]["code"], "0082")
+        self.assertEqual(chigo_matches[0]["full_code"], "8001005200d3")
+        self.assertEqual(chigo_matches[0]["code_matching"], "0689005200dd")
+
+        self.assertEqual([m["brand"] for m in easyiot.lookup_kfid("043a")], ["VIOMI", "Soyea"])  # 1082
+        self.assertEqual(easyiot.lookup_kfid("04fa")[0]["brand"], "MUSEEN")  # 1274
+        self.assertEqual(easyiot.lookup_kfid("054a")[0]["brand"], "DOMETIC")  # 1354
+        for merged, expected_len in (
+            ("Funiki", 10),
+            ("TICA", 11),
+            ("TECO", 8),
+            ("Electra", 8),
+            ("Blue Star", 11),
+            ("Pascmio", 7),
+            ("Panwosoci", 7),
+        ):
+            self.assertEqual(len(easyiot.list_easyiot_brand_codes(merged)), expected_len)
+
+        # Protocol framing & response parsing
+        self.assertEqual(easyiot.build_create_ac_command("0168"), "8001016800e8")
+        self.assertEqual(easyiot.build_match_ac_command(), "810100000080")
+        self.assertEqual(easyiot.build_feedback_enable_command(True), "820100000083")
+        self.assertEqual(easyiot.build_feedback_enable_command(False), "820000000082")
+        self.assertEqual(easyiot.build_sync_state_command(0x02, 0x08), "8f0102080084")
+
+        ok_parsed = easyiot.parse_response_frame("0689016800e6")
+        self.assertEqual(ok_parsed["type"], "ok")
+        self.assertEqual(ok_parsed["kfid_hex"], "0168")
+        self.assertEqual(ok_parsed["code"], "0360")
+
+        err_parsed = easyiot.parse_response_frame("06e0ee000008")
+        self.assertEqual(err_parsed["type"], "error")
+        self.assertEqual(err_parsed["error_code"], "ee")
+
+        status_frame = easyiot.build_frame(0x08, 0x00, 0x01, 0x08, 0x02)  # ON, cool, 24C, mid
+        status_parsed = easyiot.parse_response_frame(status_frame)
+        self.assertEqual(
+            status_parsed,
+            {"type": "ac_status", "power_idx": 0, "mode_idx": 1, "temp_idx": 8, "fan_idx": 2, "raw": status_frame},
+        )
+        self.assertIsNone(easyiot.parse_response_frame("0800010802ff"))  # bad XOR
+
+        # Concatenated 6-byte frames observed on real ZB-IR01 hardware
+        concat = easyiot.parse_response_frames("08000109020206890000008f")
+        self.assertEqual(len(concat), 2)
+        self.assertEqual(concat[0]["type"], "ac_status")
+        self.assertEqual((concat[0]["temp_idx"], concat[0]["fan_idx"]), (9, 2))
+        self.assertEqual((concat[1]["type"], concat[1]["kfid_hex"]), ("ok", "0000"))
+
+        concat_match = easyiot.parse_response_frames("0689016800e6080001090202")
+        self.assertEqual(len(concat_match), 2)
+        self.assertEqual((concat_match[0]["type"], concat_match[0]["kfid_hex"]), ("ok", "0168"))
+        self.assertEqual(concat_match[1]["type"], "ac_status")
+        self.assertEqual(easyiot.parse_response_frames("080001090202ff"), [])
+
+    def test_easyiot_unified_config_flow_and_manual_paths(self):
+        _install_stubs()
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        easyiot = importlib.import_module("custom_components.smartir.easyiot")
+
+        async def scenario():
+            hass = _FakeHass(ROOT)
+            tasks = []
+            hass.async_create_task = lambda coro: (t := asyncio.create_task(coro), tasks.append(t))[0]
+            known_states = {
+                "sensor.0xeasy1_last_received_command": NS(state="unknown"),
+                "sensor.0xzs06_learned_ir_code": NS(state="unknown"),
+            }
+            hass.states = NS(get=lambda eid: known_states.get(eid))
+
+            # 1. Auto-detect failure for unknown topic
+            flow_unknown = cf.SmartIRConfigFlow()
+            flow_unknown.hass = hass
+            err_form = await flow_unknown.async_step_climate(
+                {"controller_data": "zigbee2mqtt/0xunknown", "controller_type": "auto", "setup_mode": "match"}
+            )
+            self.assertEqual(err_form["step_id"], "climate")
+            self.assertEqual(err_form["errors"]["base"], "controller_type_unknown")
+
+            # 2. Auto-detect ZB-IR01 + progress matching -> code -> test -> change_code -> save
+            mqtt_mod.published.clear()
+            flow = cf.SmartIRConfigFlow()
+            flow.hass = hass
+            flow.flow_id = "flow_easyiot_match"
+            flow.async_show_progress = lambda **kw: {"type": "show_progress", **kw}
+            flow.async_show_progress_done = lambda **kw: {"type": "show_progress_done", **kw}
+
+            cap_form = await flow.async_step_climate(
+                {"controller_data": "zigbee2mqtt/0xeasy1/set", "controller_type": "auto", "setup_mode": "match"}
+            )
+            self.assertEqual(cap_form["step_id"], "climate_capture")
+            self.assertEqual(flow._controller_type, "easyiot")
+            self.assertEqual(flow._hub["controller_data"], "zigbee2mqtt/0xeasy1")
+
+            prog = await flow.async_step_climate_capture({"controller_data": "zigbee2mqtt/0xeasy1", "action": "match"})
+            self.assertEqual(prog["type"], "show_progress")
+            self.assertEqual(prog["progress_action"], "matching_easyiot")
+            await asyncio.sleep(0)
+            # Retained frame must be ignored, then live 0689016800e6 resolves matching
+            for cb in tuple(mqtt_mod.subs.get("zigbee2mqtt/0xeasy1", ())):
+                cb(NS(topic="zigbee2mqtt/0xeasy1", payload='{"last_received_command":"0689005200dd"}', retain=True))
+                cb(NS(topic="zigbee2mqtt/0xeasy1", payload='{"last_received_command":"0689016800e6"}', retain=False))
+            await prog["progress_task"]
+            done = await flow.async_step_climate_capture_wait()
+            self.assertEqual(done, {"type": "show_progress_done", "next_step_id": "climate_code"})
+            self.assertTrue(any(p == ("zigbee2mqtt/0xeasy1/set", {"send_command": "810100000080"}) for p in mqtt_mod.published))
+
+            code_form = await flow.async_step_climate_code()
+            self.assertEqual(code_form["step_id"], "climate_code")
+            self.assertIn("0360 (0168)", code_form["description_placeholders"]["top_match"])
+
+            review_form = await flow.async_step_climate_code({"device_code": "0168"})
+            self.assertEqual(review_form["step_id"], "climate_review")
+            self.assertEqual(set(review_form["data_schema"].schema), {"name", "controller_data", "feedback_mode", "action"})
+
+            mqtt_mod.published.clear()
+            tested_on = await flow.async_step_climate_review(
+                {"name": "Daikin AC", "controller_data": "zigbee2mqtt/0xeasy1", "feedback_mode": "native", "action": "test_on"}
+            )
+            self.assertEqual(tested_on["step_id"], "climate_review")
+            self.assertEqual(
+                mqtt_mod.published,
+                [
+                    ("zigbee2mqtt/0xeasy1/set", {"send_command": "8001016800e8"}),
+                    ("zigbee2mqtt/0xeasy1/set", {"send_command": "860100000087"}),
+                ],
+            )
+            mqtt_mod.published.clear()
+            await flow.async_step_climate_review(
+                {"name": "Daikin AC", "controller_data": "zigbee2mqtt/0xeasy1", "feedback_mode": "native", "action": "test_off"}
+            )
+            self.assertEqual(
+                mqtt_mod.published,
+                [("zigbee2mqtt/0xeasy1/set", {"send_command": "860100010086"})],
+            )
+
+            # Switch to another code of Daikin via change_code
+            back_to_code = await flow.async_step_climate_review(
+                {"name": "Daikin AC", "controller_data": "zigbee2mqtt/0xeasy1", "feedback_mode": "native", "action": "change_code"}
+            )
+            self.assertEqual(back_to_code["step_id"], "climate_code")
+            await flow.async_step_climate_code({"device_code": "0169"})
+            created = await flow.async_step_climate_review(
+                {"name": "Daikin AC", "controller_data": "zigbee2mqtt/0xeasy1", "feedback_mode": "native", "action": "save"}
+            )
+            self.assertEqual(created["type"], "create_entry")
+            self.assertEqual(created["data"]["controller_type"], "easyiot")
+            self.assertEqual(created["data"]["device_code"], 9999)
+            self.assertEqual(created["data"]["model"], "0169")
+            self.assertEqual(created["data"]["manufacturer"], "Daikin")
+            self.assertEqual(created["data"]["controller_data"], "zigbee2mqtt/0xeasy1")
+            self.assertTrue(created["data"]["feedback"])
+
+            # 3. Matching error (06e0ee000008) -> fallback to manual brand -> unlisted or listed kfid
+            flow_err = cf.SmartIRConfigFlow()
+            flow_err.hass = hass
+            await flow_err.async_step_climate(
+                {"controller_data": "zigbee2mqtt/0xeasy2", "controller_type": "easyiot", "setup_mode": "match"}
+            )
+            with patch.object(cf, "async_match_ac", side_effect=sys.modules["homeassistant.exceptions"].HomeAssistantError("timeout")):
+                retry = await flow_err.async_step_climate_capture({"controller_data": "zigbee2mqtt/0xeasy2", "action": "match"})
+                self.assertEqual(retry["errors"]["base"], "easyiot_match_failed")
+            brand_step = await flow_err.async_step_climate_capture({"controller_data": "zigbee2mqtt/0xeasy2", "action": "manual"})
+            self.assertEqual(brand_step["step_id"], "climate_brand")
+            code_step = await flow_err.async_step_climate_brand({"manufacturer": "Gree"})
+            self.assertEqual(code_step["step_id"], "climate_code")
+            await flow_err.async_step_climate_code({"device_code": "0000"})
+            created2 = await flow_err.async_step_climate_review(
+                {"name": "Gree AC", "controller_data": "zigbee2mqtt/0xeasy2", "feedback_mode": "off", "action": "save"}
+            )
+            self.assertEqual(created2["type"], "create_entry")
+            self.assertFalse(created2["data"]["feedback"])
+
+            # 4. Unlisted kfid (068906000089 -> 1536) remains selectable & savable
+            flow_unlisted = cf.SmartIRConfigFlow()
+            flow_unlisted.hass = hass
+            await flow_unlisted.async_step_climate(
+                {"controller_data": "zigbee2mqtt/0xeasy3", "controller_type": "easyiot", "setup_mode": "match"}
+            )
+            with patch.object(cf, "async_match_ac", return_value={"kfid_hex": "0600", "kfid_dec": 1536, "code": "1536", "matches": []}):
+                unlisted_code = await flow_unlisted.async_step_climate_capture({"controller_data": "zigbee2mqtt/0xeasy3", "action": "match"})
+            self.assertEqual(unlisted_code["step_id"], "climate_code")
+            await flow_unlisted.async_step_climate_code({"device_code": "0600"})
+            created3 = await flow_unlisted.async_step_climate_review(
+                {"name": "Unlisted AC", "controller_data": "zigbee2mqtt/0xeasy3", "feedback_mode": "native", "action": "save"}
+            )
+            self.assertEqual(created3["data"]["model"], "0600")
+            self.assertEqual(created3["data"]["manufacturer"], "Custom / Unlisted")
+
+            # 5. Unified manual setup flow for UFO-R4Z (zs06)
+            flow_zs = cf.SmartIRConfigFlow()
+            flow_zs.hass = hass
+            zs_brand = await flow_zs.async_step_climate(
+                {"controller_data": "zigbee2mqtt/0xzs06", "controller_type": "auto", "setup_mode": "manual"}
+            )
+            self.assertEqual(zs_brand["step_id"], "climate_brand")
+            self.assertEqual(flow_zs._controller_type, "zs06")
+            zs_code = await flow_zs.async_step_climate_brand({"manufacturer": "Mitsubishi Heavy"})
+            self.assertEqual(zs_code["step_id"], "climate_code")
+            zs_rev = await flow_zs.async_step_climate_code({"device_code": 1688})
+            self.assertEqual(zs_rev["step_id"], "climate_review")
+
+        asyncio.run(scenario())
+
+    def test_easyiot_runtime_options_and_legacy_yaml(self):
+        _install_stubs()
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        smartir = importlib.import_module("custom_components.smartir")
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        easyiot = importlib.import_module("custom_components.smartir.easyiot")
+
+        async def scenario():
+            # 1. Config Entry setup -> 9999.json -> TX & RX feedback
+            entry = NS(
+                entry_id="easyiot_entry_1",
+                unique_id="zigbee2mqtt/0xeasy_run",
+                data={
+                    "kind": "climate",
+                    "name": "Living Daikin",
+                    "controller_type": "easyiot",
+                    "device_code": 9999,
+                    "model": "0168",
+                    "manufacturer": "Daikin",
+                    "controller_data": "zigbee2mqtt/0xeasy_run",
+                    "feedback_mode": "native",
+                    "feedback": True,
+                    "delay": 0.0,
+                },
+                options={},
+                async_on_unload=lambda cb: None,
+                add_update_listener=lambda fn: (lambda: None),
+            )
+            hass = _FakeHass(ROOT, entries=[entry])
+            self.assertTrue(await smartir.async_setup_entry(hass, entry))
+            stored = hass.data[smartir.DOMAIN][entry.entry_id]
+            self.assertEqual(stored["controller_type"], "easyiot")
+
+            added = []
+            await climate_mod.async_setup_entry(hass, entry, added.extend)
+            ent = added[0]
+            mqtt_mod.published.clear()
+            await ent.async_added_to_hass()
+            self.assertEqual(
+                mqtt_mod.published,
+                [
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "8001016800e8"}),
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "820100000083"}),
+                ],
+            )
+            self.assertIn("zigbee2mqtt/0xeasy_run", mqtt_mod.subs)
+
+            # Retained 0x08 status must be ignored
+            mqtt_mod.published.clear()
+            status_cool_24 = easyiot.build_frame(0x08, 0x00, 0x01, 0x08, 0x02)
+            for cb in tuple(mqtt_mod.subs.get("zigbee2mqtt/0xeasy_run", ())):
+                await cb(NS(topic="zigbee2mqtt/0xeasy_run", payload=json.dumps({"last_received_command": status_cool_24}), retain=True))
+            self.assertEqual(ent.hvac_mode, "off")
+
+            # Live 0x08 status updates HA entity & sends 8f01 sync commands
+            for cb in tuple(mqtt_mod.subs.get("zigbee2mqtt/0xeasy_run", ())):
+                await cb(NS(topic="zigbee2mqtt/0xeasy_run", payload=json.dumps({"last_received_command": status_cool_24}), retain=False))
+            self.assertEqual(ent.hvac_mode, "cool")
+            self.assertEqual(ent.target_temperature, 24)
+            self.assertEqual(ent.fan_mode, "mid")
+            self.assertEqual(ent.extra_state_attributes["state_source"], "remote_rx")
+            self.assertEqual(ent.extra_state_attributes["controller_type"], "easyiot")
+            self.assertEqual(ent.extra_state_attributes["model"], "0168")
+            self.assertEqual(
+                mqtt_mod.published,
+                [
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "8f010000008e"}),
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "8f010101008e"}),
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "8f0102080084"}),
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "8f0104020088"}),
+                ],
+            )
+
+            # TX command sends to .../set
+            mqtt_mod.published.clear()
+            await ent.async_set_temperature(temperature=25)
+            self.assertEqual(
+                mqtt_mod.published,
+                [("zigbee2mqtt/0xeasy_run/set", {"send_command": "86010209008c"})],
+            )
+
+            # Concatenated 24-hex frame (0x08 + 0x06) still updates entity state
+            mqtt_mod.published.clear()
+            for cb in tuple(mqtt_mod.subs.get("zigbee2mqtt/0xeasy_run", ())):
+                await cb(
+                    NS(
+                        topic="zigbee2mqtt/0xeasy_run",
+                        payload=json.dumps({"last_received_command": "08000109020206890000008f"}),
+                        retain=False,
+                    )
+                )
+            self.assertEqual(ent.hvac_mode, "cool")
+            self.assertEqual(ent.target_temperature, 25)
+            self.assertEqual(ent.fan_mode, "mid")
+
+            # set_controller awaits MQTT readiness and skips publish if MQTT client is not ready
+            mqtt_mod.published.clear()
+            async def _mqtt_not_ready(_h):
+                return False
+
+            with patch.object(mqtt_mod, "async_wait_for_mqtt_client", side_effect=_mqtt_not_ready) as wait_mock:
+                await climate_mod.set_controller(ent)
+                wait_mock.assert_called_once_with(hass)
+            self.assertEqual(mqtt_mod.published, [])
+
+            # 2. OptionsFlow updates model & feedback_mode="off", rejects topic change
+            opt_flow = cf.SmartIRConfigFlow.async_get_options_flow(entry)
+            opt_flow.hass = hass
+            opt_flow.handler = entry.entry_id
+            opt_form = await opt_flow.async_step_init()
+            self.assertEqual(opt_form["type"], "form")
+            bad_opt = await opt_flow.async_step_init(
+                {
+                    "name": "Living Daikin",
+                    "model": "0169",
+                    "controller_data": "zigbee2mqtt/0xother",
+                    "feedback_mode": "off",
+                    "delay": 0.2,
+                }
+            )
+            self.assertEqual(bad_opt["errors"]["base"], "invalid_profile_or_controller")
+            good_opt = await opt_flow.async_step_init(
+                {
+                    "name": "Living Daikin",
+                    "model": "0052",
+                    "controller_data": "zigbee2mqtt/0xeasy_run",
+                    "feedback_mode": "off",
+                    "delay": 0.0,
+                }
+            )
+            self.assertEqual(good_opt["type"], "create_entry")
+            self.assertEqual(good_opt["data"]["model"], "0052")
+            self.assertEqual(good_opt["data"]["manufacturer"], "Chigo")
+            self.assertFalse(good_opt["data"]["feedback"])
+
+            # Reloaded entry with feedback_mode="off" sends 8001005200d3 + 820000000082 and does not subscribe
+            entry.options = good_opt["data"]
+            self.assertTrue(await smartir.async_setup_entry(hass, entry))
+            added_off = []
+            await climate_mod.async_setup_entry(hass, entry, added_off.extend)
+            mqtt_mod.published.clear()
+            mqtt_mod.subs.pop("zigbee2mqtt/0xeasy_run", None)
+            await added_off[0].async_added_to_hass()
+            self.assertEqual(
+                mqtt_mod.published,
+                [
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "8001005200d3"}),
+                    ("zigbee2mqtt/0xeasy_run/set", {"send_command": "820000000082"}),
+                ],
+            )
+            self.assertNotIn("zigbee2mqtt/0xeasy_run", mqtt_mod.subs)
+
+            # 3. Legacy YAML Easyiot config (/set in controller_data, no feedback_mode) stays compatible
+            legacy_data = json.loads(
+                importlib.import_module("custom_components.smartir.codes_loader").load_codebook_text("climate", 9999)
+            )
+            legacy_ent = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "Legacy Easyiot",
+                    "device_code": 9999,
+                    "model": "0168",
+                    "controller_data": "zigbee2mqtt/0xlegacy_easy/set",
+                    "delay": 0.0,
+                    "mqtt": False,
+                },
+                legacy_data,
+            )
+            mqtt_mod.published.clear()
+            await legacy_ent.async_added_to_hass()
+            self.assertEqual(
+                mqtt_mod.published,
+                [
+                    ("zigbee2mqtt/0xlegacy_easy/set", {"send_command": "8001016800e8"}),
+                    ("zigbee2mqtt/0xlegacy_easy/set", {"send_command": "820100000083"}),
+                ],
+            )
+            self.assertIn("zigbee2mqtt/0xlegacy_easy", mqtt_mod.subs)
+
+            # 4. YAML platform setup registers topic & blocks duplicate Config Flow creation
+            yaml_added = []
+            yaml_cfg = {
+                "name": "YAML Easyiot",
+                "device_code": 9999,
+                "model": "0168",
+                "controller_data": "zigbee2mqtt/0xyaml_easy/set",
+                "delay": 0.0,
+                "mqtt": False,
+            }
+            await climate_mod.async_setup_platform(hass, yaml_cfg, yaml_added.extend)
+            self.assertEqual(len(yaml_added), 1)
+            self.assertNotIn("_from_yaml", yaml_cfg)
+            yaml_ent = yaml_added[0]
+            yaml_ent.entity_id = "climate.yaml_easyiot"
+            await yaml_ent.async_added_to_hass()
+            self.assertIn("zigbee2mqtt/0xyaml_easy", hass.data[smartir.YAML_CLIMATE_CONTROLLERS_KEY])
+
+            with self.assertRaises(cf.ControllerUsedByYamlError):
+                cf.validate_controller(hass, "zigbee2mqtt/0xyaml_easy")
+            with self.assertRaises(cf.ControllerUsedByYamlError):
+                cf.validate_controller(hass, "zigbee2mqtt/0xyaml_easy/set")
+
+            flow_yaml = cf.SmartIRConfigFlow()
+            flow_yaml.hass = hass
+            yaml_err_form = await flow_yaml.async_step_climate(
+                {"controller_data": "zigbee2mqtt/0xyaml_easy/set", "controller_type": "easyiot", "setup_mode": "match"}
+            )
+            self.assertEqual(yaml_err_form["step_id"], "climate")
+            self.assertEqual(yaml_err_form["errors"]["base"], "controller_used_by_yaml")
+
+            flow_yaml_create = cf.SmartIRConfigFlow()
+            flow_yaml_create.hass = hass
+            yaml_create_err = await flow_yaml_create._create_climate(
+                {
+                    "name": "Dup YAML",
+                    "controller_type": "easyiot",
+                    "model": "0169",
+                    "controller_data": "zigbee2mqtt/0xyaml_easy",
+                    "feedback_mode": "native",
+                    "delay": 0.0,
+                }
+            )
+            self.assertEqual(yaml_create_err["step_id"], "climate_review")
+            self.assertEqual(yaml_create_err["errors"]["base"], "controller_used_by_yaml")
+
+            fake_selector = NS(
+                SelectSelector=lambda cfg: cfg,
+                SelectSelectorConfig=lambda **kw: NS(**kw),
+                SelectSelectorMode=NS(DROPDOWN="dropdown"),
+            )
+            discovered_hubs = {
+                "zigbee2mqtt/0xyaml_easy": {"controller_type": "easyiot", "name": "YAML Hub", "model": "ZB-IR01"},
+                "zigbee2mqtt/0xfree_easy": {"controller_type": "easyiot", "name": "Free Hub", "model": "ZB-IR01"},
+            }
+            with patch.object(cf, "ha_selector", fake_selector), patch.object(
+                cf, "discover_ir_controllers", return_value=discovered_hubs
+            ):
+                hub_sch = cf.hub_schema(hass, {})
+                ctrl_key = next(k for k in hub_sch.schema if getattr(k, "schema", k) == "controller_data")
+                self.assertEqual(ctrl_key.default, "zigbee2mqtt/0xfree_easy")
+                labels = {opt["value"]: opt["label"] for opt in hub_sch.schema[ctrl_key].options}
+                self.assertIn("[YAML]", labels["zigbee2mqtt/0xyaml_easy"])
+                self.assertNotIn("[YAML]", labels["zigbee2mqtt/0xfree_easy"])
+
+            await yaml_ent.async_will_remove_from_hass()
+            self.assertNotIn("zigbee2mqtt/0xyaml_easy", hass.data[smartir.YAML_CLIMATE_CONTROLLERS_KEY])
+            self.assertEqual(cf.validate_controller(hass, "zigbee2mqtt/0xyaml_easy"), "zigbee2mqtt/0xyaml_easy")
+
+        asyncio.run(scenario())
+
+    def test_z2m_mapping_registry_bridge_enrichment_and_two_step_picker(self):
+        from collections import UserDict
+
+        _install_stubs()
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        easyiot = importlib.import_module("custom_components.smartir.easyiot")
+
+        # 1. HA 2024+ Mapping (UserDict, not dict) + model_id classification matching HC 44
+        dev_items = UserDict({
+            "dev_zb": NS(
+                identifiers={("mqtt", "zigbee2mqtt_0x7cc6b6fffe464721")},
+                manufacturer="easyiot",
+                model="Infrared remote control equipped with local code library,",
+                model_id="ZB-IR01",
+                name="0x7cc6b6fffe464721",
+                name_by_user=None,
+            ),
+            "dev_ufo": NS(
+                identifiers={("mqtt", "zigbee2mqtt_0xb0e8e8fffe3b0dc6")},
+                manufacturer="Tuya",
+                model="Universal smart IR remote control (JAVIS G1 learn STOP + RX recovery)",
+                model_id="UFO-R4Z",
+                name="0xb0e8e8fffe3b0dc6",
+                name_by_user=None,
+            ),
+        })
+        ent_items = UserDict({})
+        dr_mod = _install_module("homeassistant.helpers.device_registry", async_get=lambda _h: NS(devices=dev_items))
+        er_mod = _install_module("homeassistant.helpers.entity_registry", async_get=lambda _h: NS(entities=ent_items))
+        sys.modules["homeassistant.helpers"].device_registry = dr_mod
+        sys.modules["homeassistant.helpers"].entity_registry = er_mod
+
+        hass = _FakeHass(ROOT)
+        reg_disc = easyiot.discover_ir_controllers(hass)
+        self.assertEqual(reg_disc["zigbee2mqtt/0x7cc6b6fffe464721"]["controller_type"], "easyiot")
+        self.assertEqual(reg_disc["zigbee2mqtt/0xb0e8e8fffe3b0dc6"]["controller_type"], "zs06")
+        self.assertEqual(reg_disc["zigbee2mqtt/0x7cc6b6fffe464721"]["ieee_address"], "0x7cc6b6fffe464721")
+
+        # 2. Label formatting cases
+        self.assertEqual(
+            easyiot.format_controller_label(
+                "zigbee2mqtt/0x7cc6b6fffe464721",
+                {"description": "bộ IR 01", "friendly_name": "0x7cc6b6fffe464721", "ieee_address": "0x7cc6b6fffe464721"},
+            ),
+            "bộ IR 01 (0x7cc6b6fffe464721)",
+        )
+        self.assertEqual(
+            easyiot.format_controller_label(
+                "zigbee2mqtt/PhongKhach",
+                {"description": "Bộ IR UFO", "friendly_name": "PhongKhach", "ieee_address": "0xb0e8e8fffe3b0dc6"},
+                in_yaml=True,
+                configured=True,
+            ),
+            "Bộ IR UFO — PhongKhach (0xb0e8e8fffe3b0dc6) [YAML] [Configured]",
+        )
+
+        # 3. Retained zigbee2mqtt/bridge/devices enrichment + 2-step Config Flow picker
+        bridge_payload = json.dumps([
+            {"type": "Coordinator", "ieee_address": "0x00124b00", "friendly_name": "Coordinator"},
+            {
+                "type": "Router",
+                "ieee_address": "0x7cc6b6fffe464721",
+                "friendly_name": "0x7cc6b6fffe464721",
+                "description": "bộ IR 01",
+                "model_id": "ZB-IR01",
+                "manufacturer": "easyiot",
+                "definition": {"model": "ZB-IR01", "vendor": "easyiot"},
+            },
+            {
+                "type": "Router",
+                "ieee_address": "0xb0e8e8fffe3b0dc6",
+                "friendly_name": "0xb0e8e8fffe3b0dc6",
+                "description": "Bộ IR UFO phòng khách",
+                "model_id": "UFO-R4Z",
+                "manufacturer": "Tuya",
+                "definition": {"model": "UFO-R4Z", "vendor": "Tuya"},
+            },
+        ])
+
+        orig_sub = mqtt_mod.async_subscribe
+
+        async def _sub_with_bridge(h, topic, cb, qos=0):
+            unsub = await orig_sub(h, topic, cb, qos=qos)
+            if topic == "zigbee2mqtt/bridge/devices":
+                cb(NS(topic=topic, payload=bridge_payload, retain=True))
+            return unsub
+
+        fake_selector = NS(
+            SelectSelector=lambda cfg: cfg,
+            SelectSelectorConfig=lambda **kw: NS(**kw),
+            SelectSelectorMode=NS(DROPDOWN="dropdown"),
+        )
+
+        async def scenario():
+            with patch.object(mqtt_mod, "async_subscribe", side_effect=_sub_with_bridge), patch.object(
+                cf, "ha_selector", fake_selector
+            ):
+                enriched = await easyiot.async_discover_ir_controllers(hass)
+                self.assertEqual(enriched["zigbee2mqtt/0x7cc6b6fffe464721"]["description"], "bộ IR 01")
+                self.assertEqual(enriched["zigbee2mqtt/0xb0e8e8fffe3b0dc6"]["description"], "Bộ IR UFO phòng khách")
+
+                # Step 1: choose IR type
+                flow_easy = cf.SmartIRConfigFlow()
+                flow_easy.hass = hass
+                step1 = await flow_easy.async_step_climate()
+                self.assertEqual(step1["step_id"], "climate")
+                self.assertEqual(set(step1["data_schema"].schema), {"controller_type"})
+
+                # Step 2 (easyiot): only ZB-IR01 appears, with description + IEEE ID
+                step2_easy = await flow_easy.async_step_climate({"controller_type": "easyiot"})
+                self.assertEqual(step2_easy["step_id"], "climate_controller")
+                self.assertEqual(step2_easy["description_placeholders"]["found_count"], "1")
+                easy_schema = step2_easy["data_schema"].schema
+                self.assertEqual({getattr(k, "schema", k) for k in easy_schema}, {"controller_data", "setup_mode"})
+                ctrl_key = next(k for k in easy_schema if getattr(k, "schema", k) == "controller_data")
+                self.assertEqual(ctrl_key.default, "zigbee2mqtt/0x7cc6b6fffe464721")
+                self.assertEqual(
+                    easy_schema[ctrl_key].options,
+                    [{"value": "zigbee2mqtt/0x7cc6b6fffe464721", "label": "bộ IR 01 (0x7cc6b6fffe464721)"}],
+                )
+
+                # Selecting ZB-IR01 advances to climate_capture
+                cap = await flow_easy.async_step_climate_controller(
+                    {"controller_data": "zigbee2mqtt/0x7cc6b6fffe464721", "setup_mode": "match"}
+                )
+                self.assertEqual(cap["step_id"], "climate_capture")
+
+                # Step 2 (zs06): only UFO-R4Z appears, with description + IEEE ID
+                flow_ufo = cf.SmartIRConfigFlow()
+                flow_ufo.hass = hass
+                step2_ufo = await flow_ufo.async_step_climate({"controller_type": "zs06"})
+                self.assertEqual(step2_ufo["step_id"], "climate_controller")
+                self.assertEqual(step2_ufo["description_placeholders"]["found_count"], "1")
+                ufo_schema = step2_ufo["data_schema"].schema
+                ufo_key = next(k for k in ufo_schema if getattr(k, "schema", k) == "controller_data")
+                self.assertEqual(
+                    ufo_schema[ufo_key].options,
+                    [{"value": "zigbee2mqtt/0xb0e8e8fffe3b0dc6", "label": "Bộ IR UFO phòng khách (0xb0e8e8fffe3b0dc6)"}],
+                )
 
         asyncio.run(scenario())
 
