@@ -552,17 +552,23 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             raise HomeAssistantError("This profile is RX-only; independent TX templates are required")
 
     def _swing_modes_for(self, mode, fan):
-        branch = self._commands.get(mode, {}).get(fan, {})
+        mode_branch = self._commands.get(mode)
+        if not isinstance(mode_branch, dict):
+            return []
+        branch = mode_branch.get(fan)
         if not isinstance(branch, dict):
             return []
         return list(branch) if branch and all(isinstance(value, dict) for value in branch.values()) else []
 
     def _fans_for(self, mode):
+        mode_branch = self._commands.get(mode)
+        if not isinstance(mode_branch, dict):
+            return []
         if self._legacy_profile:
             usable = {ref["state"].get("fan") for ref in self._rx_profile["candidate_references"]
                       if ref["state"].get("mode") == mode}
-            return [fan for fan in self._commands.get(mode, {}) if fan in usable]
-        return list(self._commands.get(mode, {}))
+            return [fan for fan in mode_branch if fan in usable]
+        return list(mode_branch)
 
     def _resolve_tx_temperature(self, branch, temperature):
         key = format(temperature, "g")
@@ -618,7 +624,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
     async def _send_v2_state(self, mode, temperature, fan, swing=None):
         self._require_tx()
         try:
-            swing = self._valid_swing(mode, fan, swing)
+            if mode != HVACMode.OFF:
+                swing = self._valid_swing(mode, fan, swing)
             tx_temp, command = self._resolve_state_command(mode, temperature, fan, swing)
         except (KeyError, TypeError, ValueError) as err:
             raise HomeAssistantError("No TX template for the requested state") from err
@@ -632,8 +639,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             return  # A different remote state captured during guard takes precedence.
         # Optimistic after publish + experimental guard; never an AC acknowledgment.
         self._hvac_mode, self._target_temperature, self._current_fan_mode = mode, tx_temp, fan
-        self._current_swing_mode = swing
         if mode != HVACMode.OFF:
+            self._current_swing_mode = swing
             self._last_on_operation = mode
         self._state_source = "ha_tx_optimistic"
         self.async_write_ha_state()
@@ -805,7 +812,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 last_mode = self._last_on_operation or self._operation_modes[1]
                 fans = self._fans_for(last_mode)
                 fan = self._current_fan_mode if self._current_fan_mode in fans else next(iter(fans), None)
-                branch = self._commands.get(last_mode, {}).get(fan, {})
+                mode_branch = self._commands.get(last_mode)
+                branch = mode_branch.get(fan, {}) if isinstance(mode_branch, dict) else {}
                 if self._legacy_profile and self._swing_modes_for(last_mode, fan):
                     branch = branch.get(self._valid_swing(last_mode, fan, self._current_swing_mode), {})
                 if last_mode == HVACMode.FAN_ONLY or not isinstance(branch, dict):
@@ -897,7 +905,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
                 raise HomeAssistantError("Unsupported fan mode")
             if self._hvac_mode == HVACMode.OFF:
                 self._current_fan_mode = fan_mode
-                self._current_swing_mode = self._valid_swing(self._last_on_operation, fan_mode, self._current_swing_mode)
+                ref_mode = self._last_on_operation or (self._operation_modes[1] if len(self._operation_modes) > 1 else None)
+                self._current_swing_mode = self._valid_swing(ref_mode, fan_mode, self._current_swing_mode)
                 self.async_write_ha_state()
             else:
                 mode_fans = self._fans_for(self._hvac_mode)

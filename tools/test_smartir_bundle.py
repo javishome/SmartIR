@@ -3288,6 +3288,130 @@ class SmartIRBundleTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_legacy_rx_profile_turn_off_preserves_swing_and_sends_off_ir(self):
+        _install_stubs()
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        climate_mod = importlib.import_module("custom_components.smartir.climate")
+        ir_profile = importlib.import_module("custom_components.smartir.ir_profile")
+
+        prof_1183 = ir_profile.compile_legacy_profile(str(ROOT), 1183)
+        prof_1000 = ir_profile.compile_legacy_profile(str(ROOT), 1000)
+
+        off_b64 = prof_1183["data"]["commands"]["off"]
+        self.assertTrue(ir_profile.broadlink_tx(off_b64))
+        self.assertTrue(ir_profile.broadlink_tx(off_b64.rstrip("=")))
+        with self.assertRaises(ValueError):
+            ir_profile.broadlink_tx("not!base64")
+        with self.assertRaises(ValueError):
+            ir_profile.broadlink_tx("abcde")
+
+        async def scenario():
+            # 1. Legacy profile with swingModes (code 1183, Gree) where commands["off"] is a str
+            hass = _FakeHass(ROOT)
+            topic = "zigbee2mqtt/0xb0e8e8fffeecb1b6"
+            ent = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "Gree1183",
+                    "device_code": 1183,
+                    "controller_data": topic,
+                    "delay": 0,
+                    "mqtt": False,
+                    "unique_id": "gree1183",
+                    "rx_profile": prof_1183,
+                    "feedback_mode": "protocol",
+                    "tx_guard": 0.0,
+                    "stop_wait": 0.0,
+                    "rearm_delay": 0.0,
+                },
+                prof_1183["data"],
+            )
+            self.assertEqual(ent._swing_modes_for("off", "auto"), [])
+            self.assertEqual(ent._fans_for("off"), [])
+            self.assertEqual(ent._swing_modes_for(None, "auto"), [])
+
+            await ent.async_added_to_hass()
+
+            # Setting fan mode while OFF before ever turning on must not crash on None _last_on_operation
+            await ent.async_set_fan_mode("low")
+            self.assertEqual(ent.fan_mode, "low")
+            self.assertIn(ent.swing_mode, ent.swing_modes)
+
+            # Turn on, set swing="mid", fan="auto", temperature=26.0
+            await ent.async_set_hvac_mode("cool")
+            await ent.async_set_swing_mode("mid")
+            await ent.async_set_fan_mode("auto")
+            await ent.async_set_temperature(temperature=26.0)
+            self.assertEqual(
+                (ent.hvac_mode, ent.target_temperature, ent.fan_mode, ent.swing_mode),
+                ("cool", 26.0, "auto", "mid"),
+            )
+
+            # Turning off via async_set_hvac_mode("off") must send IR and preserve swing_mode
+            mqtt_mod.published.clear()
+            await ent.async_set_hvac_mode("off")
+            self.assertTrue(
+                any(
+                    t == f"{topic}/set" and isinstance(p, dict) and "ir_code_to_send" in p
+                    for t, p in mqtt_mod.published
+                )
+            )
+            self.assertEqual(ent.hvac_mode, "off")
+            self.assertEqual(ent.swing_mode, "mid")
+            self.assertEqual(ent.target_temperature, 26.0)
+            self.assertEqual(ent.fan_mode, "auto")
+
+            # Turn back on and turn off via async_turn_off()
+            await ent.async_turn_on()
+            self.assertEqual(ent.hvac_mode, "cool")
+            self.assertEqual(ent.swing_mode, "mid")
+
+            mqtt_mod.published.clear()
+            await ent.async_turn_off()
+            self.assertTrue(
+                any(
+                    t == f"{topic}/set" and isinstance(p, dict) and "ir_code_to_send" in p
+                    for t, p in mqtt_mod.published
+                )
+            )
+            self.assertEqual(ent.hvac_mode, "off")
+            self.assertEqual(ent.swing_mode, "mid")
+            await ent.async_will_remove_from_hass()
+
+            # 2. Legacy profile without swingModes (code 1000)
+            topic_1000 = "zigbee2mqtt/0x1000off"
+            ent_1000 = climate_mod.SmartIRClimate(
+                hass,
+                {
+                    "name": "NoSwing1000",
+                    "device_code": 1000,
+                    "controller_data": topic_1000,
+                    "delay": 0,
+                    "mqtt": False,
+                    "unique_id": "noswing1000",
+                    "rx_profile": prof_1000,
+                    "feedback_mode": "protocol",
+                    "tx_guard": 0.0,
+                    "stop_wait": 0.0,
+                    "rearm_delay": 0.0,
+                },
+                prof_1000["data"],
+            )
+            await ent_1000.async_added_to_hass()
+            await ent_1000.async_set_hvac_mode("cool")
+            mqtt_mod.published.clear()
+            await ent_1000.async_set_hvac_mode("off")
+            self.assertTrue(
+                any(
+                    t == f"{topic_1000}/set" and isinstance(p, dict) and "ir_code_to_send" in p
+                    for t, p in mqtt_mod.published
+                )
+            )
+            self.assertEqual(ent_1000.hvac_mode, "off")
+            await ent_1000.async_will_remove_from_hass()
+
+        asyncio.run(scenario())
+
 
 class _FakeRespUpdate:
     def __init__(self, payload):

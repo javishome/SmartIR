@@ -84,6 +84,14 @@ def normalize_broadlink_raw(raw_all):
     return [min(t, 65535) for t in trimmed]
 
 
+def _normalize_broadlink_b64(value: str) -> str:
+    """Normalize whitespace and Base64 padding in legacy Broadlink IR strings."""
+    cleaned = "".join(value.split()).rstrip("=")
+    if not cleaned or len(cleaned) % 4 == 1:
+        raise ValueError("invalid Broadlink Base64 length")
+    return cleaned + ("=" * ((-len(cleaned)) % 4))
+
+
 def compile_broadlink_codebook(code, *, _zf=None):
     """Compile one bundled Broadlink codebook; decoded TX is candidate-only."""
     if type(code) != int or code <= 0:
@@ -716,7 +724,8 @@ def broadlink_tx(value):
     if not isinstance(value, str) or len(value) > 12000:
         raise ValueError("tx: expected bounded Broadlink Base64")
     try:
-        packet = base64.b64decode(value, validate=True)
+        normalized = _normalize_broadlink_b64(value)
+        packet = base64.b64decode(normalized, validate=True)
         if len(packet) < 8 or packet[:2] != b"\x26\x00":
             raise ValueError("tx: expected Broadlink IR packet")
         length = int.from_bytes(packet[2:4], "little")
@@ -725,7 +734,7 @@ def broadlink_tx(value):
         raw = normalize_broadlink_raw(decode_broadlink_bytes(packet))
         if not 3 <= len(raw) <= MAX_PULSES:
             raise ValueError("tx: invalid Broadlink timings length")
-        return encode_ir(value)
+        return encode_ir(normalized)
     except (ValueError, binascii.Error, IndexError, OverflowError, AssertionError) as err:
         raise ValueError("tx: invalid Broadlink IR code") from err
 
