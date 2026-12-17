@@ -79,7 +79,8 @@
       "matching_easyiot": "ZB-IR01 matching active... Point your AC remote at the ZB-IR01 and press ON/OFF within 30 seconds."
     },
     "error": {
-      "invalid_profile_or_controller": "Invalid/missing profile or kfid, duplicate controller, or feedback disabled for an RX-only profile. Options cannot change the controller topic.",
+      "invalid_profile_or_controller": "Invalid/missing AC profile or kfid, invalid MQTT topic, or feedback disabled for an RX-only profile.",
+      "controller_already_configured": "This IR controller is already configured for another air conditioner in SmartIR (1 IR controller = 1 AC entity). To change the AC code, open Configure on the existing SmartIR entry; to run setup again, delete the existing entry first.",
       "controller_used_by_yaml": "This IR controller MQTT topic is already used by a YAML SmartIR climate entity. Remove or comment out the YAML configuration and restart Home Assistant before setting it up here to avoid kfid/feedback conflicts.",
       "controller_type_unknown": "Could not auto-detect controller type for this MQTT topic. Please choose UFO-R4Z or Easyiot ZB-IR01 manually.",
       "easyiot_match_failed": "ZB-IR01 did not recognize the remote code (timeout or unsupported remote). Try again or choose the brand manually.",
@@ -117,7 +118,8 @@
       }
     },
     "error": {
-      "invalid_profile_or_controller": "Invalid/missing profile or kfid, duplicate controller, or feedback disabled for RX-only. Controller topic cannot change.",
+      "invalid_profile_or_controller": "Invalid/missing AC profile or kfid, or feedback disabled for an RX-only profile. Controller topic cannot change.",
+      "controller_already_configured": "This IR controller is already used by another SmartIR air conditioner entry. Each IR controller can only be linked to one AC entity.",
       "controller_used_by_yaml": "This IR controller MQTT topic is also used by a YAML SmartIR climate entity. Remove or comment out the YAML configuration and restart Home Assistant to avoid kfid/feedback conflicts."
     }
   },

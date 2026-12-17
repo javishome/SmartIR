@@ -3412,6 +3412,88 @@ class SmartIRBundleTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_duplicate_controller_shows_dedicated_error(self):
+        _install_stubs()
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        fake_selector = NS(
+            SelectSelector=lambda cfg: cfg,
+            SelectSelectorConfig=lambda **kw: NS(**kw),
+            SelectSelectorMode=NS(DROPDOWN="dropdown"),
+        )
+
+        # Verify translations exist in strings, en, vi under both config.error and options.error
+        for rel in ("strings.json", "translations/en.json", "translations/vi.json"):
+            data = json.loads((ROOT / "custom_components" / "smartir" / rel).read_text(encoding="utf-8"))
+            self.assertIn("controller_already_configured", data["config"]["error"], rel)
+            self.assertIn("controller_already_configured", data["options"]["error"], rel)
+
+        existing_entry = NS(
+            entry_id="01MA1PNG4GGWV14HM5V3NY5G9Z",
+            unique_id="zigbee2mqtt/0xb0e8e8fffeecb1b6",
+            title="SmartIR UFO-R4Z - FUJITSU HL",
+            data={
+                "kind": "climate",
+                "name": "SmartIR UFO-R4Z - FUJITSU HL",
+                "device_code": 90002,
+                "controller_data": "zigbee2mqtt/0xb0e8e8fffeecb1b6",
+                "feedback_mode": "protocol",
+            },
+            options={},
+        )
+        hass = _FakeHass(ROOT, entries=[existing_entry])
+
+        with self.assertRaises(cf.ControllerAlreadyConfiguredError):
+            cf.validate_controller(hass, "zigbee2mqtt/0xb0e8e8fffeecb1b6")
+        with self.assertRaises(cf.ControllerAlreadyConfiguredError):
+            cf.validate_controller(hass, "zigbee2mqtt/0xb0e8e8fffeecb1b6/set")
+        self.assertEqual(
+            cf.validate_controller(
+                hass, "zigbee2mqtt/0xb0e8e8fffeecb1b6", exclude=existing_entry.entry_id
+            ),
+            "zigbee2mqtt/0xb0e8e8fffeecb1b6",
+        )
+
+        async def scenario():
+            with patch.object(cf, "ha_selector", fake_selector):
+                # 1. 2-step controller picker (Select UFO-R4Z / ZS06 device)
+                flow_picker = cf.SmartIRConfigFlow()
+                flow_picker.hass = hass
+                await flow_picker.async_step_climate({"controller_type": "zs06"})
+                err_picker = await flow_picker.async_step_climate_controller(
+                    {"controller_data": "zigbee2mqtt/0xb0e8e8fffeecb1b6", "setup_mode": "manual"}
+                )
+                self.assertEqual(err_picker["step_id"], "climate_controller")
+                self.assertEqual(err_picker["errors"]["base"], "controller_already_configured")
+
+                # 2. Direct topic submit in async_step_climate
+                flow_direct = cf.SmartIRConfigFlow()
+                flow_direct.hass = hass
+                err_direct = await flow_direct.async_step_climate(
+                    {
+                        "controller_data": "zigbee2mqtt/0xb0e8e8fffeecb1b6",
+                        "controller_type": "zs06",
+                        "setup_mode": "manual",
+                    }
+                )
+                self.assertEqual(err_direct["step_id"], "climate")
+                self.assertEqual(err_direct["errors"]["base"], "controller_already_configured")
+
+                # 3. Direct create climate entry
+                flow_create = cf.SmartIRConfigFlow()
+                flow_create.hass = hass
+                err_create = await flow_create._create_climate(
+                    {
+                        "name": "Gree Test",
+                        "device_code": 1183,
+                        "controller_data": "zigbee2mqtt/0xb0e8e8fffeecb1b6",
+                        "feedback_mode": "protocol",
+                    }
+                )
+                self.assertEqual(err_create["step_id"], "climate_review")
+                self.assertEqual(err_create["errors"]["base"], "controller_already_configured")
+
+        asyncio.run(scenario())
+
 
 class _FakeRespUpdate:
     def __init__(self, payload):

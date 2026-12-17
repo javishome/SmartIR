@@ -47,6 +47,10 @@ _LOGGER = logging.getLogger(__name__)
 class ControllerUsedByYamlError(ValueError):
     """Raised when an MQTT controller topic is already used by a YAML SmartIR climate entity."""
 
+
+class ControllerAlreadyConfiguredError(ValueError):
+    """Raised when an MQTT controller topic is already configured by another SmartIR climate entry."""
+
 CONTROLLER_TYPE_LABELS = {
     "auto": "Auto-detect from Zigbee2MQTT (Recommended)",
     "zs06": "UFO-R4Z / ZS06 (SmartIR 2-way)",
@@ -460,7 +464,16 @@ def validate_controller(hass, topic, exclude=None):
             except ValueError:
                 norm_other = other_topic
             if norm_other == topic:
-                raise ValueError("controller already configured")
+                existing_title = getattr(entry, "title", None) or other.get("name") or entry.entry_id
+                _LOGGER.warning(
+                    "Controller topic %s is already configured by SmartIR climate entry '%s'; "
+                    "blocking duplicate setup (1 IR controller = 1 AC entity)",
+                    topic,
+                    existing_title,
+                )
+                raise ControllerAlreadyConfiguredError(
+                    f"controller already configured by '{existing_title}'"
+                )
     yaml_holders = yaml_controller_entities(hass, topic)
     if yaml_holders:
         _LOGGER.warning(
@@ -576,6 +589,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             current = dict(user_input)
             try:
                 topic = validate_controller(self.hass, user_input["controller_data"])
+            except ControllerAlreadyConfiguredError:
+                errors["base"] = "controller_already_configured"
             except ControllerUsedByYamlError:
                 errors["base"] = "controller_used_by_yaml"
             except ValueError:
@@ -643,6 +658,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             current = {**current, **user_input}
             try:
                 topic = validate_controller(self.hass, user_input["controller_data"])
+            except ControllerAlreadyConfiguredError:
+                errors["base"] = "controller_already_configured"
             except ControllerUsedByYamlError:
                 errors["base"] = "controller_used_by_yaml"
             except ValueError:
@@ -757,6 +774,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return await self.async_step_climate_brand()
                 try:
                     topic = validate_controller(self.hass, user_input["controller_data"])
+                except ControllerAlreadyConfiguredError:
+                    errors["base"] = "controller_already_configured"
                 except ControllerUsedByYamlError:
                     errors["base"] = "controller_used_by_yaml"
                 except ValueError:
@@ -796,6 +815,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 topic = validate_controller(self.hass, user_input["controller_data"])
+            except ControllerAlreadyConfiguredError:
+                errors["base"] = "controller_already_configured"
             except ControllerUsedByYamlError:
                 errors["base"] = "controller_used_by_yaml"
             except ValueError:
@@ -1147,6 +1168,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return await self.async_step_climate_code()
                 try:
                     await validate_easyiot_climate(self.hass, values)
+                except ControllerAlreadyConfiguredError:
+                    errors["base"] = "controller_already_configured"
                 except ControllerUsedByYamlError:
                     errors["base"] = "controller_used_by_yaml"
                 except (ValueError, OSError):
@@ -1189,6 +1212,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 values["feedback"] = user_input["feedback_mode"] != "off"
             try:
                 await validate_climate(self.hass, values)
+            except ControllerAlreadyConfiguredError:
+                errors["base"] = "controller_already_configured"
             except ControllerUsedByYamlError:
                 errors["base"] = "controller_used_by_yaml"
             except (ValueError, OSError):
@@ -1269,6 +1294,8 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await validate_easyiot_climate(self.hass, values)
             else:
                 await validate_climate(self.hass, values)
+        except ControllerAlreadyConfiguredError:
+            errors["base"] = "controller_already_configured"
         except ControllerUsedByYamlError:
             errors["base"] = "controller_used_by_yaml"
         except (ValueError, OSError):
@@ -1308,6 +1335,8 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
                     if current.get("manufacturer") and "manufacturer" not in submitted:
                         submitted["manufacturer"] = current["manufacturer"]
                     await validate_easyiot_climate(self.hass, submitted, entry.entry_id)
+                except ControllerAlreadyConfiguredError:
+                    errors["base"] = "controller_already_configured"
                 except ControllerUsedByYamlError:
                     errors["base"] = "controller_used_by_yaml"
                 except (ValueError, OSError):
@@ -1339,6 +1368,8 @@ class SmartIROptionsFlowHandler(config_entries.OptionsFlow):
                     await validate_climate(self.hass, submitted, entry.entry_id)
                     if resume_feedback and is_paused and not getattr(active_ctrl, "closed", False):
                         await active_ctrl.async_set_feedback_pause(False)
+            except ControllerAlreadyConfiguredError:
+                errors["base"] = "controller_already_configured"
             except ControllerUsedByYamlError:
                 errors["base"] = "controller_used_by_yaml"
             except (ValueError, OSError):

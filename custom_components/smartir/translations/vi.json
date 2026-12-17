@@ -79,7 +79,8 @@
       "matching_easyiot": "ZB-IR01 đang ở chế độ dò mã... Hướng remote điều hòa về phía ZB-IR01 và bấm nút BẬT/TẮT trong vòng 30 giây."
     },
     "error": {
-      "invalid_profile_or_controller": "Mã điều hòa / kfid hoặc topic MQTT không hợp lệ, topic đã được dùng cho thiết bị khác, hoặc mã chỉ nhận (RX-only) nhưng đang tắt phản hồi. Không thể đổi topic trong Cấu hình.",
+      "invalid_profile_or_controller": "Mã điều hòa / kfid hoặc topic MQTT không hợp lệ, hoặc mã chỉ nhận (RX-only) nhưng đang tắt phản hồi.",
+      "controller_already_configured": "Bộ điều khiển hồng ngoại này đã được cấu hình cho một điều hòa khác trong SmartIR (mỗi bộ hồng ngoại chỉ gắn với 1 điều hòa). Để đổi mã điều hòa, hãy vào mục Cấu hình (Configure) của thiết bị hiện có; nếu muốn thiết lập lại từ đầu, hãy xóa thiết bị cũ trước.",
       "controller_used_by_yaml": "Topic MQTT của bộ hồng ngoại này đang được dùng bởi một điều hòa SmartIR cấu hình trong YAML. Hãy xóa/comment cấu hình YAML đó và khởi động lại Home Assistant trước khi thiết lập tại đây để tránh ghi đè mã kfid và xung đột phản hồi.",
       "controller_type_unknown": "Không tự nhận diện được loại bộ hồng ngoại cho topic MQTT này. Vui lòng chọn thủ công UFO-R4Z hoặc Easyiot ZB-IR01.",
       "easyiot_match_failed": "ZB-IR01 không nhận dạng được mã remote (hết thời gian chờ hoặc remote chưa hỗ trợ). Hãy thử lại hoặc chọn hãng thủ công.",
@@ -117,7 +118,8 @@
       }
     },
     "error": {
-      "invalid_profile_or_controller": "Mã thiết bị / kfid hoặc topic MQTT không hợp lệ, bị trùng controller, hoặc mã RX-only đang tắt phản hồi. Không thể đổi topic MQTT tại đây.",
+      "invalid_profile_or_controller": "Mã thiết bị / kfid không hợp lệ, hoặc mã RX-only đang tắt phản hồi. Không thể đổi topic MQTT tại đây.",
+      "controller_already_configured": "Bộ điều khiển hồng ngoại này đang được dùng bởi một điều hòa SmartIR khác. Mỗi bộ hồng ngoại chỉ có thể gắn với 1 điều hòa.",
       "controller_used_by_yaml": "Topic MQTT của bộ hồng ngoại này đang bị dùng trùng với một điều hòa SmartIR cấu hình trong YAML. Hãy xóa/comment cấu hình YAML đó và khởi động lại Home Assistant để tránh ghi đè mã kfid và xung đột phản hồi."
     }
   },
