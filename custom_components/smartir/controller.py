@@ -79,7 +79,7 @@ class EASYIOTController(AbstractController):
     async def send(self, command):
         """Send a command."""
         from homeassistant.components import mqtt
-        from .easyiot import publish_topic
+        from .ir_discovery import publish_topic
 
         payload = json.dumps({"send_command": command})
         await mqtt.async_publish(

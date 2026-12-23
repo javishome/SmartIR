@@ -28,14 +28,16 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.const import UnitOfTemperature
 from .controller import get_controller
 from .easyiot import (
-    CONTROLLER_TYPE_EASYIOT,
     EASYIOT_CLIMATE_DEVICE_CODE,
     build_create_ac_command,
     build_feedback_enable_command,
     build_sync_state_command,
-    normalize_base_topic,
     normalize_kfid_hex,
     parse_response_frames,
+)
+from .ir_discovery import (
+    CONTROLLER_TYPE_EASYIOT,
+    normalize_base_topic,
     publish_topic,
 )
 from homeassistant.components import mqtt

@@ -131,7 +131,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     config = {**entry.data, **entry.options}
     if entry.data.get("kind") == "climate":
         from homeassistant.components import mqtt
-        from .easyiot import CONTROLLER_TYPE_EASYIOT, EASYIOT_CLIMATE_DEVICE_CODE
+        from .easyiot import EASYIOT_CLIMATE_DEVICE_CODE
+        from .ir_discovery import CONTROLLER_TYPE_EASYIOT
 
         controller_type = config.get("controller_type", "zs06")
         if controller_type == CONTROLLER_TYPE_EASYIOT:

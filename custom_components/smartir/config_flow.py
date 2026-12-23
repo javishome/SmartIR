@@ -16,20 +16,22 @@ from . import (
     YAML_CLIMATE_CONTROLLERS_KEY,
 )
 from .easyiot import (
-    CONTROLLER_TYPE_EASYIOT,
-    CONTROLLER_TYPE_ZS06,
     EASYIOT_CLIMATE_DEVICE_CODE,
-    async_discover_ir_controllers,
     async_match_ac,
     async_test_ac_command,
-    detect_controller_type,
-    discover_ir_controllers,
-    format_controller_label,
     list_easyiot_brand_codes,
     list_easyiot_brands,
     lookup_kfid,
-    normalize_base_topic,
     normalize_kfid_hex,
+)
+from .ir_discovery import (
+    CONTROLLER_TYPE_EASYIOT,
+    CONTROLLER_TYPE_ZS06,
+    async_discover_ir_controllers,
+    detect_controller_type,
+    discover_ir_controllers,
+    format_controller_label,
+    normalize_base_topic,
 )
 from .ir_profile import (bundled_catalog, load_profile, match_bundled_manufacturer,
                          profile_test_reference, signed_timings, verify_labeled_holdout,
@@ -837,7 +839,13 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     timings = signed_timings(raw["timings"])
                     result = await self._match_with_brand_fallback(timings)
                     catalog = await self.hass.async_add_executor_job(bundled_catalog)
-                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                except (HomeAssistantError, ValueError, OSError, TimeoutError) as err:
+                    _LOGGER.warning(
+                        "SmartIR %s capture/match failed on %s: %s",
+                        getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06),
+                        topic,
+                        str(err) or type(err).__name__,
+                    )
                     errors["base"] = "capture_failed"
                 else:
                     self._commit_match_result(pending, [timings], result, catalog)
@@ -890,7 +898,13 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 try:
                     raw = await capture_profile(self.hass, {"tx_enabled": False}, topic)
                     self._pending_timings1 = signed_timings(raw["timings"])
-                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                except (HomeAssistantError, ValueError, OSError, TimeoutError) as err:
+                    _LOGGER.warning(
+                        "SmartIR %s step 1 capture failed on %s: %s",
+                        getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06),
+                        topic,
+                        str(err) or type(err).__name__,
+                    )
                     self._step1_error = "capture_failed"
 
             self._step1_capture_task = self.hass.async_create_task(_run_capture1())
@@ -919,7 +933,13 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 try:
                     self._pending_result1 = await self._match_with_brand_fallback(timings1)
                     self._pending_catalog1 = await self.hass.async_add_executor_job(bundled_catalog)
-                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                except (HomeAssistantError, ValueError, OSError, TimeoutError) as err:
+                    _LOGGER.warning(
+                        "SmartIR %s step 1 match failed for %s: %s",
+                        getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06),
+                        self._manufacturer,
+                        str(err) or type(err).__name__,
+                    )
                     self._step1_error = "capture_failed"
 
             self._step1_match_task = self.hass.async_create_task(_run_match1())
@@ -994,7 +1014,13 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 timings2 = signed_timings(raw2["timings"])
                 result = await self._match_with_brand_fallback(first_timings, timings2)
                 catalog = await self.hass.async_add_executor_job(bundled_catalog)
-            except (HomeAssistantError, ValueError, OSError, TimeoutError):
+            except (HomeAssistantError, ValueError, OSError, TimeoutError) as err:
+                _LOGGER.warning(
+                    "SmartIR %s step 2 capture/match failed on %s: %s",
+                    getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06),
+                    self._capture["controller_data"],
+                    str(err) or type(err).__name__,
+                )
                 errors["base"] = "capture_failed"
             else:
                 self._commit_match_result(self._capture, [first_timings, timings2], result, catalog)
@@ -1024,7 +1050,13 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 try:
                     raw2 = await capture_profile(self.hass, {"tx_enabled": False}, topic)
                     self._pending_timings2 = signed_timings(raw2["timings"])
-                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                except (HomeAssistantError, ValueError, OSError, TimeoutError) as err:
+                    _LOGGER.warning(
+                        "SmartIR %s step 2 capture failed on %s: %s",
+                        getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06),
+                        topic,
+                        str(err) or type(err).__name__,
+                    )
                     self._step2_error = "capture_failed"
 
             self._step2_capture_task = self.hass.async_create_task(_run_capture2())
@@ -1054,7 +1086,13 @@ class SmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 try:
                     self._pending_result2 = await self._match_with_brand_fallback(first_timings, timings2)
                     self._pending_catalog2 = await self.hass.async_add_executor_job(bundled_catalog)
-                except (HomeAssistantError, ValueError, OSError, TimeoutError):
+                except (HomeAssistantError, ValueError, OSError, TimeoutError) as err:
+                    _LOGGER.warning(
+                        "SmartIR %s step 2 match failed for %s: %s",
+                        getattr(self, "_controller_type", CONTROLLER_TYPE_ZS06),
+                        self._manufacturer,
+                        str(err) or type(err).__name__,
+                    )
                     self._step2_error = "capture_failed"
 
             self._step2_match_task = self.hass.async_create_task(_run_match2())

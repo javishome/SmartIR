@@ -3116,6 +3116,202 @@ class SmartIRBundleTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_z2m_builtin_javis_ir_g1_unique_id_suffix_and_capture_warning(self):
+        from collections import UserDict
+
+        _install_stubs()
+        mqtt_mod = sys.modules["homeassistant.components.mqtt"]
+        cf = importlib.import_module("custom_components.smartir.config_flow")
+        easyiot = importlib.import_module("custom_components.smartir.easyiot")
+        ir_discovery = importlib.import_module("custom_components.smartir.ir_discovery")
+
+        # 0. Canonical home is ir_discovery; easyiot retains backward-compatible re-exports
+        self.assertEqual(ir_discovery.discover_ir_controllers.__module__, "custom_components.smartir.ir_discovery")
+        self.assertIs(easyiot.discover_ir_controllers, ir_discovery.discover_ir_controllers)
+        self.assertIs(easyiot.async_discover_ir_controllers, ir_discovery.async_discover_ir_controllers)
+        self.assertIs(easyiot._classify_model, ir_discovery._classify_model)
+        self.assertIs(easyiot.format_controller_label, ir_discovery.format_controller_label)
+        self.assertIs(easyiot.detect_controller_type, ir_discovery.detect_controller_type)
+
+        # 1. Both built-in JAVIS-IR-G1 and external UFO-R4Z classify as zs06
+        self.assertEqual(
+            ir_discovery._classify_model(
+                "Universal smart IR remote control (JAVIS G1 learn STOP + RX recovery)",
+                "JAVIS",
+                "JAVIS-IR-G1",
+            ),
+            "zs06",
+        )
+        self.assertEqual(
+            ir_discovery._classify_model(
+                "Universal smart IR remote control (JAVIS G1 learn STOP + RX recovery)",
+                "Tuya",
+                "UFO-R4Z",
+            ),
+            "zs06",
+        )
+
+        # 2. Registry discovery without bridge/devices: JAVIS-IR-G1 model_id + Z2M _zigbee2mqtt unique_id suffixes
+        dev_items = UserDict({
+            "dev_javis": NS(
+                identifiers={("mqtt", "zigbee2mqtt_0x1111111111111111")},
+                manufacturer="JAVIS",
+                model="Universal smart IR remote control (JAVIS G1 learn STOP + RX recovery)",
+                model_id="JAVIS-IR-G1",
+                name="0x1111111111111111",
+                name_by_user=None,
+            ),
+            "dev_ufo_uid": NS(
+                identifiers={("mqtt", "zigbee2mqtt_0xb0e8e8fffe3b0dc6")},
+                manufacturer="Unknown",
+                model="Generic IR",
+                model_id="GENERIC",
+                name="0xb0e8e8fffe3b0dc6",
+                name_by_user=None,
+            ),
+            "dev_easy_uid": NS(
+                identifiers={("mqtt", "zigbee2mqtt_0x7cc6b6fffe464721")},
+                manufacturer="Unknown",
+                model="Generic IR",
+                model_id="GENERIC",
+                name="0x7cc6b6fffe464721",
+                name_by_user=None,
+            ),
+        })
+        ent_items = UserDict({
+            "e1": NS(device_id="dev_ufo_uid", unique_id="0xb0e8e8fffe3b0dc6_learned_ir_code_zigbee2mqtt"),
+            "e2": NS(device_id="dev_ufo_uid", unique_id="0xb0e8e8fffe3b0dc6_switch_learn_ir_code_zigbee2mqtt"),
+            "e3": NS(device_id="dev_easy_uid", unique_id="0x7cc6b6fffe464721_last_received_command_zigbee2mqtt"),
+        })
+        dr_mod = _install_module("homeassistant.helpers.device_registry", async_get=lambda _h: NS(devices=dev_items))
+        er_mod = _install_module("homeassistant.helpers.entity_registry", async_get=lambda _h: NS(entities=ent_items))
+        sys.modules["homeassistant.helpers"].device_registry = dr_mod
+        sys.modules["homeassistant.helpers"].entity_registry = er_mod
+
+        hass = _FakeHass(ROOT)
+        reg_disc = ir_discovery.discover_ir_controllers(hass)
+        self.assertEqual(reg_disc["zigbee2mqtt/0x1111111111111111"]["controller_type"], "zs06")
+        self.assertEqual(reg_disc["zigbee2mqtt/0xb0e8e8fffe3b0dc6"]["controller_type"], "zs06")
+        self.assertEqual(reg_disc["zigbee2mqtt/0x7cc6b6fffe464721"]["controller_type"], "easyiot")
+        self.assertEqual(ir_discovery.detect_controller_type(hass, "zigbee2mqtt/0x1111111111111111"), "zs06")
+
+        # 3. detect_controller_type state fallbacks for Z2M button/infrared entities
+        empty_dr = _install_module("homeassistant.helpers.device_registry", async_get=lambda _h: NS(devices=UserDict({})))
+        empty_er = _install_module("homeassistant.helpers.entity_registry", async_get=lambda _h: NS(entities=UserDict({})))
+        with patch.object(sys.modules["homeassistant.helpers"], "device_registry", empty_dr), patch.object(
+            sys.modules["homeassistant.helpers"], "entity_registry", empty_er
+        ):
+            hass.states = NS(get=lambda eid: NS(state="unknown") if eid == "button.0x2222_switch_learn_ir_code" else None)
+            self.assertEqual(ir_discovery.detect_controller_type(hass, "zigbee2mqtt/0x2222"), "zs06")
+            hass.states = NS(get=lambda eid: NS(state="unknown") if eid == "infrared.0x3333_learned_ir_timings" else None)
+            self.assertEqual(ir_discovery.detect_controller_type(hass, "zigbee2mqtt/0x3333"), "zs06")
+
+        # 4. async_discover_ir_controllers enriches built-in JAVIS-IR-G1, external UFO-R4Z, and ZB-IR01 together
+        bridge_payload = json.dumps([
+            {
+                "type": "Router",
+                "ieee_address": "0x1111111111111111",
+                "friendly_name": "0x1111111111111111",
+                "description": "Bộ IR G1 tích hợp",
+                "model_id": "TS1201",
+                "manufacturer": "_TZ3290_gnl5a6a5xvql7c2a",
+                "definition": {"model": "JAVIS-IR-G1", "vendor": "JAVIS"},
+            },
+            {
+                "type": "Router",
+                "ieee_address": "0xb0e8e8fffe3b0dc6",
+                "friendly_name": "0xb0e8e8fffe3b0dc6",
+                "description": "Bộ IR UFO phòng khách",
+                "model_id": "TS1201",
+                "manufacturer": "_TZ3290_gnl5a6a5xvql7c2a",
+                "definition": {"model": "UFO-R4Z", "vendor": "Tuya"},
+            },
+            {
+                "type": "Router",
+                "ieee_address": "0x7cc6b6fffe464721",
+                "friendly_name": "0x7cc6b6fffe464721",
+                "description": "bộ IR 01",
+                "model_id": "ZB-IR01",
+                "manufacturer": "easyiot",
+                "definition": {"model": "ZB-IR01", "vendor": "easyiot"},
+            },
+        ])
+        orig_sub = mqtt_mod.async_subscribe
+
+        async def _sub_with_bridge(h, topic, cb, qos=0):
+            unsub = await orig_sub(h, topic, cb, qos=qos)
+            if topic == "zigbee2mqtt/bridge/devices":
+                cb(NS(topic=topic, payload=bridge_payload, retain=True))
+            return unsub
+
+        fake_selector = NS(
+            SelectSelector=lambda cfg: cfg,
+            SelectSelectorConfig=lambda **kw: NS(**kw),
+            SelectSelectorMode=NS(DROPDOWN="dropdown"),
+        )
+
+        async def scenario():
+            with patch.object(mqtt_mod, "async_subscribe", side_effect=_sub_with_bridge), patch.object(
+                cf, "ha_selector", fake_selector
+            ):
+                enriched = await ir_discovery.async_discover_ir_controllers(hass)
+                info = enriched["zigbee2mqtt/0x1111111111111111"]
+                self.assertEqual(info["controller_type"], "zs06")
+                self.assertEqual(info["description"], "Bộ IR G1 tích hợp")
+                self.assertEqual(info["model"], "JAVIS-IR-G1")
+
+                # 2-step Config Flow: zs06 dropdown includes BOTH JAVIS-IR-G1 and UFO-R4Z
+                flow_zs06 = cf.SmartIRConfigFlow()
+                flow_zs06.hass = hass
+                step2_zs06 = await flow_zs06.async_step_climate({"controller_type": "zs06"})
+                self.assertEqual(step2_zs06["step_id"], "climate_controller")
+                self.assertEqual(step2_zs06["description_placeholders"]["found_count"], "2")
+                zs06_schema = step2_zs06["data_schema"].schema
+                zs06_key = next(k for k in zs06_schema if getattr(k, "schema", k) == "controller_data")
+                self.assertEqual(
+                    zs06_schema[zs06_key].options,
+                    [
+                        {"value": "zigbee2mqtt/0x1111111111111111", "label": "Bộ IR G1 tích hợp (0x1111111111111111)"},
+                        {"value": "zigbee2mqtt/0xb0e8e8fffe3b0dc6", "label": "Bộ IR UFO phòng khách (0xb0e8e8fffe3b0dc6)"},
+                    ],
+                )
+
+                # 2-step Config Flow: easyiot dropdown ONLY lists ZB-IR01
+                flow_easy = cf.SmartIRConfigFlow()
+                flow_easy.hass = hass
+                step2_easy = await flow_easy.async_step_climate({"controller_type": "easyiot"})
+                self.assertEqual(step2_easy["step_id"], "climate_controller")
+                self.assertEqual(step2_easy["description_placeholders"]["found_count"], "1")
+                easy_schema = step2_easy["data_schema"].schema
+                easy_key = next(k for k in easy_schema if getattr(k, "schema", k) == "controller_data")
+                self.assertEqual(
+                    easy_schema[easy_key].options,
+                    [{"value": "zigbee2mqtt/0x7cc6b6fffe464721", "label": "bộ IR 01 (0x7cc6b6fffe464721)"}],
+                )
+
+            # 5. Config Flow logs WARNING with TimeoutError when capture times out
+            hass.async_create_task = asyncio.create_task
+            flow = cf.SmartIRConfigFlow()
+            flow.hass = hass
+            flow.flow_id = "flow_timeout_warn_test"
+            flow.async_show_progress = lambda **kw: {"type": "show_progress", **kw}
+            flow.async_show_progress_done = lambda **kw: {"type": "show_progress_done", **kw}
+            flow._controller_type = "zs06"
+            flow._manufacturer = "Panasonic"
+            flow._pending_capture = {"controller_data": "zigbee2mqtt/0x1111111111111111"}
+
+            with patch.object(cf, "capture_profile", side_effect=TimeoutError()), self.assertLogs(
+                "custom_components.smartir.config_flow", level="WARNING"
+            ) as cm:
+                prog = await flow.async_step_climate_capture_wait()
+                await prog["progress_task"]
+                done = await flow.async_step_climate_capture_wait()
+
+            self.assertEqual(done, {"type": "show_progress_done", "next_step_id": "climate_capture"})
+            self.assertTrue(any("TimeoutError" in line for line in cm.output), cm.output)
+
+        asyncio.run(scenario())
+
     def test_ha_2024_4_4_compatibility_climate_fan_and_config_flow(self):
         from collections import UserDict
 
